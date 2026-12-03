@@ -158,6 +158,38 @@ export const MIGRATIONS: string[] = [
    WHERE waiting_options IS NOT NULL`,
   `ALTER TABLE runs ADD COLUMN scope_note TEXT`,
   `ALTER TABLE runs ADD COLUMN previous_verified_head TEXT`,
+  // Commit reviews (lib/commit-review.ts): one range, no pull request.
+  `CREATE TABLE IF NOT EXISTS commit_reviews (
+     id TEXT PRIMARY KEY,
+     rule_id TEXT NOT NULL,
+     rule_name TEXT NOT NULL,
+     repo TEXT NOT NULL,
+     change_key TEXT NOT NULL,
+     policy TEXT NOT NULL,
+     patch_id TEXT,
+     head_sha TEXT NOT NULL,
+     base_sha TEXT NOT NULL,
+     branch TEXT NOT NULL,
+     mode TEXT NOT NULL,
+     prior_review_id TEXT,
+     interdiff_tree TEXT,
+     scope_note TEXT,
+     files TEXT NOT NULL,
+     diff_delivery TEXT,
+     status TEXT NOT NULL,
+     verdict TEXT,
+     findings TEXT NOT NULL,
+     body TEXT,
+     detail TEXT,
+     thread_id TEXT,
+     provider TEXT,
+     model TEXT,
+     model_source TEXT,
+     started_at INTEGER NOT NULL,
+     finished_at INTEGER
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_commit_reviews_thread ON commit_reviews(thread_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_commit_reviews_change ON commit_reviews(rule_id, change_key, policy, started_at DESC)`,
 ];
 
 type Row = Record<string, unknown>;

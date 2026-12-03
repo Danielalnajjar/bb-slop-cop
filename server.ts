@@ -4,6 +4,7 @@
 // draft -> ready-for-review edge, matches PRs against enabled rules, and spawns
 // a review thread per match. When that thread goes idle, SlopCop verifies the
 // outcome against GitHub itself rather than trusting the agent's transcript.
+import { createHash } from "node:crypto";
 import {
   defineRpcContract,
   type BbPluginApi,
@@ -15,7 +16,21 @@ import { z } from "zod";
 import { createGhClient, type GhClient, type GhComment } from "./lib/gh";
 import { createStore, MIGRATIONS, SUPERSEDED_DETAIL, WAITING_CANCELLED_DETAIL, type ProvisionDispatchOptions, type Store } from "./lib/db";
 import { buildPrompt, buildThreadTitle, type DispatchContext } from "./lib/dispatch";
-import { buildReviewEnvironment, resolveReviewMachine } from "./lib/review-input";
+import { buildReviewEnvironment, pinnedReviewEnvironment, resolveReviewMachine } from "./lib/review-input";
+import {
+  assertSha,
+  buildCommitPrompt,
+  COMMIT_REVIEW_MAX_WAIT_SECONDS,
+  createCommitReviewStore,
+  FOLLOW_UP_MAX_LINES,
+  openMustFix,
+  parseCommitVerdict,
+  verifyCommitBranch,
+  type CommitReview,
+  type CommitReviewer,
+  type CommitReviewOutcome,
+} from "./lib/commit-review";
+import type { CommitPreparation } from "./lib/review-delta";
 import {
   buildLeanCodexArgs,
   buildLeanCodexEnvEntries,
@@ -276,6 +291,7 @@ export default async function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
   bb.storage.migrate(db, MIGRATIONS);
   const store: Store = createStore(db as never);
+  const commitReviews = createCommitReviewStore(db as never);
   const reviewHost = bb.hosts.experimental_client({ contract: slopcopHostContract });
 
   const THREAD_ORIGIN_CACHE_MAX = 512;
@@ -973,6 +989,36 @@ export default async function plugin(bb: BbPluginApi) {
     bb.log.info(`run ${run.id} (${rule.name} #${pullRequest.number}) -> ${store.getRun(run.id)?.status} (carried from ${priorHeadSha.slice(0, 7)})`);
   }
 
+  /**
+   * The rule's stored composer request, ready for `threads.spawn`.
+   *
+   * `spawn` takes prompt XOR input. The composer stores its draft under
+   * `input`, so it is dropped — the prompt SlopCop builds is what runs.
+   * `executionInputSources` tells the server which fields the caller chose
+   * explicitly; anything not marked explicit falls back to the project's
+   * remembered default. The composer omits `providerId` there, so replaying
+   * its request verbatim silently dropped our provider and resolved the
+   * project's instead — which then rejected the (valid) model as unknown.
+   * Anything we actually send is by definition an explicit choice.
+   */
+  function spawnExecution(request: NonNullable<Rule["request"]>): Record<string, unknown> {
+    const { input: _draftInput, ...execution } = request as Record<string, unknown>;
+    const sources: Record<string, string> = {
+      ...((execution.executionInputSources as Record<string, string>) ?? {}),
+    };
+    for (const field of [
+      "providerId",
+      "model",
+      "reasoningLevel",
+      "serviceTier",
+      "permissionMode",
+    ]) {
+      if (execution[field] !== undefined) sources[field] = "explicit";
+    }
+    execution.executionInputSources = sources;
+    return execution;
+  }
+
   async function startReview(
     rule: Rule,
     pullRequest: PullRequest,
@@ -1045,32 +1091,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     let preparingInputs = false;
     try {
-      // `spawn` takes prompt XOR input. The composer stores its draft under
-      // `input`, so it must be dropped here — the prompt SlopCop builds from
-      // the rule + PR context is what actually runs.
-      const { input: _draftInput, ...execution } = rule.request as Record<
-        string,
-        unknown
-      >;
-      // `executionInputSources` tells the server which fields the caller chose
-      // explicitly; anything not marked explicit falls back to the project's
-      // remembered default. The composer omits `providerId` there, so replaying
-      // its request verbatim silently dropped our provider and resolved the
-      // project's instead — which then rejected the (valid) model as unknown.
-      // Anything we actually send is by definition an explicit choice.
-      const sources: Record<string, string> = {
-        ...((execution.executionInputSources as Record<string, string>) ?? {}),
-      };
-      for (const field of [
-        "providerId",
-        "model",
-        "reasoningLevel",
-        "serviceTier",
-        "permissionMode",
-      ]) {
-        if (execution[field] !== undefined) sources[field] = "explicit";
-      }
-      execution.executionInputSources = sources;
+      const execution = spawnExecution(rule.request);
       const sectionId = resolveThreadSectionId(
         defaultThreadSection,
         defaultThreadSection.length > 0
@@ -2132,7 +2153,13 @@ export default async function plugin(bb: BbPluginApi) {
   ): Promise<void> {
     const inProgress = finalizing.get(threadId);
     if (inProgress !== undefined) return inProgress;
-    const promise = finishRunOnce(threadId, finalMessage, noVerdict, recoverLiveOutput).finally(() => {
+    const commit = commitReviews.findByThread(threadId);
+    const work = commit === null
+      ? finishRunOnce(threadId, finalMessage, noVerdict, recoverLiveOutput)
+      : commit.status === "running"
+        ? finishCommitReview(commit, finalMessage, noVerdict)
+        : cleanUpCommitThread(commit.threadId, false);
+    const promise = work.finally(() => {
       finalizing.delete(threadId);
     });
     finalizing.set(threadId, promise);
@@ -2215,7 +2242,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   function hasReviewInProgress(threadId: string): boolean {
     const run = store.findRunByThread(threadId);
-    return run !== null && isReviewInProgress(run);
+    if (run !== null) return isReviewInProgress(run);
+    return commitReviews.findByThread(threadId)?.status === "running";
   }
 
   /**
@@ -2457,6 +2485,414 @@ export default async function plugin(bb: BbPluginApi) {
     }
     await finishRun(run.threadId, null, CANCELLED_DETAIL);
     await stopReviewThread(run.threadId);
+  }
+
+  // --- commit reviews (no pull request) ------------------------------------
+  //
+  // A rule's review of one exact base..head range, for a caller (the landing
+  // command) that reads a verdict instead of PR comments. It shares the rule's
+  // agent configuration and prompt, and nothing else: no comment, no Check,
+  // no run row, no dedupe. Every path that does not end in a parsed verdict
+  // records `incomplete`.
+
+  /** Commit reviews this process is still starting; the sweep leaves them alone. */
+  const commitStarting = new Set<string>();
+  const commitKeysStarting = new Set<string>();
+
+  /** The provider and model that actually ran the review, as far as BB records them. */
+  async function commitReviewer(review: CommitReview): Promise<{
+    provider: string | null;
+    model: string | null;
+    modelSource: CommitReview["modelSource"];
+  }> {
+    const threadId = review.threadId;
+    if (threadId === null) return { provider: null, model: null, modelSource: null };
+    let provider: string | null = null;
+    try {
+      provider = (await waitForWork(() => bb.sdk.threads.get({ threadId }))).providerId ?? null;
+    } catch (error) {
+      watcherSignal?.throwIfAborted();
+      bb.log.warn(`could not read the provider of commit review ${review.id}: ${
+        error instanceof Error ? error.message : String(error)
+      }`);
+    }
+    // The requested model names the rule's provider; it says nothing about another.
+    if (provider === null || provider !== review.provider) return { provider, model: null, modelSource: null };
+    try {
+      const fallbacks = await waitForWork(() => bb.sdk.threads.events.list({
+        threadId,
+        types: ["provider/modelFallback"],
+      }));
+      const fallback = (fallbacks.at(-1)?.data as { fallbackModel?: unknown } | undefined)?.fallbackModel;
+      return typeof fallback === "string" && fallback.length > 0
+        ? { provider, model: fallback, modelSource: "fallback" }
+        : { provider, model: review.model, modelSource: "requested" };
+    } catch (error) {
+      watcherSignal?.throwIfAborted();
+      bb.log.warn(`could not read model fallbacks of commit review ${review.id}: ${
+        error instanceof Error ? error.message : String(error)
+      }`);
+      return { provider, model: null, modelSource: null };
+    }
+  }
+
+  async function cleanUpCommitThread(threadId: string | null, stop: boolean): Promise<void> {
+    if (threadId === null) return;
+    if (stop) await stopReviewThread(threadId);
+    await waitForWork(() => archiveReviewThread(bb, threadId));
+  }
+
+  async function finishCommitReview(
+    review: CommitReview,
+    finalMessage: string | null,
+    noVerdict: string | null,
+  ): Promise<void> {
+    const prior = review.priorReviewId === null ? null : commitReviews.get(review.priorReviewId);
+    const outcome: CommitReviewOutcome = noVerdict !== null
+      ? { status: "incomplete", detail: noVerdict, body: finalMessage }
+      : review.priorReviewId !== null && prior === null
+        ? { status: "incomplete", detail: `the earlier review ${review.priorReviewId} is gone`, body: finalMessage }
+        : parseCommitVerdict(finalMessage, review, prior === null ? [] : openMustFix(prior));
+    // Reviewer metadata is best effort; it never holds back the verdict.
+    let reviewer: CommitReviewer = { provider: null, model: null, modelSource: null };
+    try {
+      reviewer = await commitReviewer(review);
+    } catch (error) {
+      watcherSignal?.throwIfAborted();
+    }
+    if (commitReviews.finish(review.id, outcome, reviewer)) {
+      commitReadFailures.delete(review.id);
+      bb.log.info(
+        `commit review ${review.id} (${review.ruleName} ${review.repo}@${review.headSha.slice(0, 12)}): ${outcome.status}${
+          outcome.status === "incomplete" ? ` — ${outcome.detail}` : ""
+        }`,
+      );
+      announce();
+    }
+    await cleanUpCommitThread(review.threadId, false);
+  }
+
+  /** The rule's review machine and the project checkout on it, which the worktree comes from. */
+  async function commitReviewSource(request: NonNullable<Rule["request"]>): Promise<{ hostId: string; path: string }> {
+    const machine = await waitForWork(() => resolveReviewMachine(bb.sdk, request));
+    if (machine.type !== "existing") {
+      throw new Error("commit reviews need the rule to run on an existing machine with a project checkout");
+    }
+    const project = await waitForWork(() => bb.sdk.projects.get({ projectId: request.projectId }));
+    const source = project.sources.find(candidate => candidate.hostId === machine.hostId && candidate.path);
+    if (source?.path == null) throw new Error(`the project has no checkout on review machine ${machine.hostId}`);
+    return { hostId: machine.hostId, path: source.path };
+  }
+
+  type CommitTarget = { headSha: string; baseSha: string; branch: string; changeKey: string; patchId: string | null };
+
+  /**
+   * One review lifecycle per rule and change key at a time, so a candidate's
+   * earlier verdict cannot change between choosing it and recording this one.
+   */
+  async function startCommitReview(rule: Rule, target: CommitTarget): Promise<CommitReview> {
+    const key = JSON.stringify([rule.id, target.changeKey]);
+    const active = commitReviews.listRunning().find(review => review.ruleId === rule.id && review.changeKey === target.changeKey);
+    if (active !== undefined || commitKeysStarting.has(key)) {
+      throw new Error(`a commit review for change key '${target.changeKey}' is already running${
+        active === undefined ? "" : ` (${active.id})`
+      }; wait for its verdict or cancel it`);
+    }
+    commitKeysStarting.add(key);
+    try {
+      return await startCommitReviewOnce(rule, target);
+    } finally {
+      commitKeysStarting.delete(key);
+    }
+  }
+
+  async function startCommitReviewOnce(rule: Rule, target: CommitTarget): Promise<CommitReview> {
+    if (!rule.enabled) throw new Error(`rule '${rule.name}' is disabled`);
+    const request = rule.request;
+    if (request === null) {
+      throw new Error(`rule '${rule.name}' has no agent configuration — open it in the SlopCop panel and save it once`);
+    }
+    if (ghLogin === null) throw new Error("SlopCop's gh is not authenticated; see `bb slopcop status`");
+    const ghRequest: GhClient["request"] = (...args) => waitForWork(() => gh.request(...args));
+    await verifyCommitBranch(ghRequest, { repo: rule.repo, headSha: target.headSha, branch: target.branch });
+    // A verdict carries, or is followed up, only under the prompt and agent it was given under.
+    const policy = createHash("sha256").update(JSON.stringify({ prompt: rule.prompt, request })).digest("hex").slice(0, 32);
+    const latest = commitReviews.latestVerdict(rule.id, target.changeKey, policy);
+    const prior = latest !== null && latest.repo === rule.repo ? latest : null;
+    const source = await commitReviewSource(request);
+    let prepared: CommitPreparation;
+    try {
+      const timeout = AbortSignal.timeout(180_000);
+      prepared = await reviewHost.call("prepareCommitReview", {
+        repo: rule.repo, sourcePath: source.path, head: target.headSha, base: target.baseSha,
+        prior: prior === null ? null : { head: prior.headSha, base: prior.baseSha },
+        maxLines: FOLLOW_UP_MAX_LINES,
+      }, { hostId: source.hostId, signal: watcherSignal ? AbortSignal.any([watcherSignal, timeout]) : timeout });
+    } catch (error) {
+      watcherSignal?.throwIfAborted();
+      throw new Error(`could not prepare the review on ${source.hostId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (prepared.kind === "refused") throw new Error(prepared.detail);
+    const follow = prepared.follow;
+    const mode: CommitReview["mode"] = follow?.kind === "fix" ? "follow-up" : follow?.kind === "unchanged" ? "carried" : "full";
+    const patchBase64 = follow?.kind === "fix" ? follow.patchBase64 : mode === "full" ? prepared.patchBase64 : null;
+    const review: CommitReview = {
+      id: newId("commit"),
+      ruleId: rule.id,
+      ruleName: rule.name,
+      repo: rule.repo,
+      ...target,
+      policy,
+      mode,
+      priorReviewId: mode === "full" ? null : prior!.id,
+      interdiffTree: follow?.kind === "fix" || follow?.kind === "unchanged" ? follow.tree : null,
+      scopeNote: follow?.kind === "full" ? `${follow.reason}: ${follow.detail}` : null,
+      files: follow?.kind === "fix" ? follow.files : mode === "carried" ? [] : prepared.files,
+      diffDelivery: mode === "carried" ? null : patchBase64 === null ? "worktree" : "attached",
+      status: "running",
+      verdict: null,
+      findings: [],
+      body: null,
+      detail: null,
+      threadId: null,
+      provider: request.providerId,
+      model: request.model,
+      modelSource: "requested",
+      startedAt: Date.now(),
+      finishedAt: null,
+    };
+    if (mode === "carried") {
+      // The candidate is the reviewed change on a later base: its verdict and
+      // open must-fix findings stand, under their original IDs.
+      const carried: CommitReview = {
+        ...review,
+        status: prior!.status,
+        verdict: prior!.verdict,
+        findings: openMustFix(prior!),
+        scopeNote: `carried from ${prior!.id}: the same change on base ${target.baseSha}`,
+        body: prior!.body,
+        provider: prior!.provider,
+        model: prior!.model,
+        modelSource: prior!.modelSource,
+        finishedAt: Date.now(),
+      };
+      commitReviews.insert(carried);
+      announce();
+      bb.log.info(`commit review ${carried.id} carried ${prior!.id} (${carried.status}) onto ${target.headSha.slice(0, 12)}`);
+      return carried;
+    }
+    commitStarting.add(review.id);
+    commitReviews.insert(review);
+    try {
+      const { defaultThreadSection } = await readSettings();
+      const sectionId = resolveThreadSectionId(
+        defaultThreadSection,
+        defaultThreadSection.length > 0
+          ? await waitForWork(() => bb.sdk.threadSections.list())
+          : [],
+      );
+      const patch = patchBase64 === null ? undefined : await waitForWork(() =>
+        bb.sdk.projects.attachments.upload({
+          projectId: request.projectId, filename: `slopcop-${review.id}.patch`,
+          clientFile: Buffer.from(patchBase64, "base64"), mimeType: "text/plain",
+        }),
+      );
+      // Preparation fetched head into this machine's checkout, so BB creates
+      // the worktree from that exact commit rather than a branch that can move.
+      const environment = await waitForWork(() => pinnedReviewEnvironment(bb.sdk, request, target.headSha));
+      const prompt = buildCommitPrompt(rule, review, mode === "follow-up" ? prior : null, patch?.name ?? null);
+      const thread = await waitForWork(() => bb.sdk.threads.spawn({
+        ...spawnExecution(request),
+        environment,
+        ...(patch === undefined ? { prompt } : { input: [{ type: "text", text: prompt }, patch] }),
+        title: `SlopCop commit${mode === "follow-up" ? " follow-up" : ""}: ${rule.name} — ${target.headSha.slice(0, 12)} [${review.id}]`,
+        visibility: rule.visibility,
+        ...(sectionId === undefined ? {} : { sectionId }),
+      } as never));
+      const threadId = (thread as { id: string }).id;
+      commitReviews.setThread(review.id, threadId);
+      announce();
+      bb.log.info(`started ${mode} commit review ${review.id} (${rule.name} ${rule.repo}@${target.headSha.slice(0, 12)}) -> ${threadId}`);
+      const current = commitReviews.get(review.id)!;
+      if (current.status !== "running") {
+        // Cancelled while the thread was starting.
+        await cleanUpCommitThread(threadId, true);
+        return current;
+      }
+      // The terminal event may have arrived before spawn returned the ID; the
+      // sweep also reads the thread's state, so a missed event cannot strand it.
+      const pending = pendingFinish.get(threadId);
+      pendingFinish.delete(threadId);
+      if (pending !== undefined) {
+        await finishCommitReview({ ...review, threadId }, pending.finalMessage, pending.noVerdict);
+      }
+      return commitReviews.get(review.id)!;
+    } catch (error) {
+      // On shutdown a spawn may still create the thread; the next load's sweep
+      // binds it by title or records the review incomplete.
+      if (watcherSignal?.aborted === true) throw error;
+      const detail = `the review did not start: ${error instanceof Error ? error.message : String(error)}`;
+      commitReviews.finish(review.id, { status: "incomplete", detail, body: null }, {
+        provider: null,
+        model: null,
+        modelSource: null,
+      });
+      announce();
+      throw new Error(`${detail} (commit review ${review.id})`);
+    } finally {
+      commitStarting.delete(review.id);
+    }
+  }
+
+  /** Records the cancel before anything else can finish the review, then stops its thread. */
+  async function cancelCommitReview(review: CommitReview): Promise<CommitReview> {
+    const won = commitReviews.finish(review.id, { status: "incomplete", detail: "cancelled by caller", body: null }, {
+      provider: review.provider,
+      model: review.model,
+      modelSource: review.modelSource,
+    });
+    const current = commitReviews.get(review.id)!;
+    if (!won) throw new Error(`commit review ${review.id} already finished: ${current.status}`);
+    announce();
+    if (current.threadId !== null) await cleanUpCommitThread(current.threadId, true);
+    else if (!commitStarting.has(review.id)) {
+      // A start interrupted before binding may still have created the thread.
+      for (const orphan of await findCommitThreads(review.id)) await cleanUpCommitThread(orphan, true);
+    }
+    return current;
+  }
+
+  const COMMIT_SWEEP_MS = 15_000;
+  const COMMIT_UNSTARTED_GRACE_MS = 120_000;
+  const COMMIT_READ_ATTEMPTS = 5;
+  const commitReadFailures = new Map<string, number>();
+
+  async function findCommitThreads(reviewId: string): Promise<string[]> {
+    const matches = new Set<string>();
+    for (const archived of [false, true]) {
+      for (let offset = 0; ; offset += 100) {
+        const threads = await waitForWork(() => bb.sdk.threads.list({
+          originPluginId: bb.pluginId, includeHidden: true, archived, limit: 100, offset,
+        }));
+        for (const thread of threads) {
+          if (thread.originPluginId === bb.pluginId && thread.title?.endsWith(`[${reviewId}]`) === true) matches.add(thread.id);
+        }
+        if (threads.length < 100) break;
+      }
+    }
+    return [...matches];
+  }
+
+  /**
+   * Finishes running commit reviews from their threads' state. Events are
+   * process-local and a thread can end unannounced (archived before its ID was
+   * bound, or while this plugin was not loaded), so this runs on a schedule and
+   * does not wait for GitHub or the PR watcher.
+   */
+  async function sweepCommitReviews(): Promise<void> {
+    for (const review of commitReviews.listRunning()) {
+      if (commitStarting.has(review.id)) continue;
+      try {
+        let threadId = review.threadId;
+        if (threadId === null) {
+          // A start interrupted between spawn and binding its thread.
+          const matches = await findCommitThreads(review.id);
+          if (matches.length === 1) {
+            threadId = matches[0]!;
+            commitReviews.setThread(review.id, threadId);
+            if (commitReviews.get(review.id)?.status !== "running") {
+              // Cancelled while the thread was being looked up.
+              await cleanUpCommitThread(threadId, true);
+              continue;
+            }
+          } else {
+            if (matches.length > 1 || Date.now() - review.startedAt > COMMIT_UNSTARTED_GRACE_MS) {
+              await finishCommitReview(review, null, matches.length > 1
+                ? "more than one thread claims this review"
+                : "the review thread never started");
+              for (const orphan of matches) await cleanUpCommitThread(orphan, true);
+            }
+            continue;
+          }
+        }
+        const bound = { ...review, threadId };
+        const thread = (await waitForWork(() => bb.sdk.threads.get({ threadId: threadId! }))) as {
+          status: string;
+          archivedAt?: number | null;
+          deletedAt?: number | null;
+          queuedMessageCount?: number;
+        };
+        const outcome = reviewThreadOutcome(thread);
+        if (outcome.kind === "running" || (thread.queuedMessageCount ?? 0) > 0) {
+          commitReadFailures.delete(review.id);
+          continue;
+        }
+        if (outcome.kind === "finished") {
+          // The failure count resets only once the output was read too.
+          const output = (await waitForWork(() => bb.sdk.threads.output({ threadId: threadId! }))).output;
+          await finishCommitReview(bound, output, null);
+          continue;
+        }
+        if (thread.status === "error" && (await retryQueuedFor(threadId))) continue;
+        await finishCommitReview(bound, null, outcome.reason ?? (await describeThreadFailure(threadId, null)));
+      } catch (error) {
+        watcherSignal?.throwIfAborted();
+        const message = error instanceof Error ? error.message : String(error);
+        const failures = (commitReadFailures.get(review.id) ?? 0) + 1;
+        commitReadFailures.set(review.id, failures);
+        bb.log.warn(`could not read commit review ${review.id} (attempt ${failures}): ${message}`);
+        if (failures >= COMMIT_READ_ATTEMPTS) {
+          await finishCommitReview(review, null, `SlopCop could not read the review thread: ${message}`)
+            .catch(() => undefined);
+        }
+      }
+    }
+  }
+
+  function commitReviewOutput(review: CommitReview) {
+    return {
+      id: review.id,
+      repo: review.repo,
+      rule: review.ruleName,
+      changeKey: review.changeKey,
+      patchId: review.patchId,
+      headSha: review.headSha,
+      baseSha: review.baseSha,
+      branch: review.branch,
+      mode: review.mode,
+      priorReviewId: review.priorReviewId,
+      scopeNote: review.scopeNote,
+      status: review.status,
+      verdict: review.verdict,
+      findings: review.findings,
+      // Only a verdict has open findings to override; an incomplete review has none to name.
+      openMustFix: review.status === "pass" || review.status === "findings" ? openMustFix(review).map(finding => finding.id) : null,
+      body: review.body,
+      detail: review.detail,
+      threadId: review.threadId,
+      provider: review.provider,
+      model: review.model,
+      modelSource: review.modelSource,
+      filesChanged: review.files.length,
+      diffDelivery: review.diffDelivery,
+      startedAt: review.startedAt,
+      finishedAt: review.finishedAt,
+    };
+  }
+
+  function describeCommitReview(review: CommitReview): string {
+    const lines = [
+      `${review.id}  ${review.status}  ${review.mode}  ${review.ruleName}  ${review.repo}  change ${review.changeKey}`,
+      `head ${review.headSha}  base ${review.baseSha}  (${review.files.length} paths, branch ${review.branch})`,
+      ...(review.priorReviewId === null ? [] : [`follows: ${review.priorReviewId}`]),
+      ...(review.scopeNote === null ? [] : [`scope: ${review.scopeNote}`]),
+      ...(review.diffDelivery === "worktree" ? ["diff: too large to attach; the reviewer read it from Git"] : []),
+      ...(review.status === "incomplete" ? [] : openMustFix(review)).map(finding => `open must-fix ${finding.id}: ${finding.title ?? finding.text.split("\n")[0]}`),
+      `reviewer: ${review.provider ?? "unknown"} ${review.model ?? ""}${review.modelSource === "fallback" ? " (fallback)" : ""}`.trimEnd(),
+      ...(review.threadId === null ? [] : [`thread: ${review.threadId}`]),
+      ...(review.detail === null ? [] : [`detail: ${review.detail}`]),
+    ];
+    return review.body === null ? lines.join("\n") : `${lines.join("\n")}\n\n${review.body}`;
   }
 
   // --- shared helpers for rpc + cli ---------------------------------------
@@ -2777,6 +3213,12 @@ export default async function plugin(bb: BbPluginApi) {
         summary: "Show gh auth and watched repos",
         usage: "bb slopcop status",
       },
+      {
+        name: "commit-review",
+        summary: "Review an exact base..head commit range with no pull request; posts nothing",
+        usage:
+          `bb slopcop commit-review start <rule> --head <sha> --base <sha> --branch <branch> --change-key <key> [--patch-id <id>] [--json] | show <id> [--wait <seconds ≤${COMMIT_REVIEW_MAX_WAIT_SECONDS}>] [--json] | cancel <id> [--json] | list [--limit N] [--json]`,
+      },
     ],
     async run(argv) {
       const flag = (name: string): string | undefined => {
@@ -2794,6 +3236,78 @@ export default async function plugin(bb: BbPluginApi) {
         // fall through to the usage error.
         const sub =
           rawSub !== undefined && rawSub.startsWith("--") ? undefined : rawSub;
+
+        if (command === "commit-review") {
+          const usage =
+            `Usage: bb slopcop commit-review start <rule> --head <sha> --base <sha> --branch <branch> --change-key <key> [--patch-id <id>] [--json]\n` +
+            `       bb slopcop commit-review show <id> [--wait <seconds ≤${COMMIT_REVIEW_MAX_WAIT_SECONDS}>] [--json]\n` +
+            `       bb slopcop commit-review cancel <id> [--json]\n` +
+            `       bb slopcop commit-review list [--limit N] [--json]`;
+          /** A value flag: absent is undefined; present without a value is an error. */
+          const value = (name: string): string | undefined => {
+            const index = argv.indexOf(`--${name}`);
+            if (index < 0) return undefined;
+            const given = argv[index + 1];
+            if (given === undefined || given.startsWith("--")) throw new Error(`--${name} needs a value`);
+            return given;
+          };
+          const print = (review: CommitReview) =>
+            ok(json ? JSON.stringify(commitReviewOutput(review), null, 2) : describeCommitReview(review));
+          const find = (id: string | undefined) => {
+            const review = id === undefined || id.startsWith("--") ? null : commitReviews.get(id);
+            if (review === null) throw new Error(`no commit review '${id ?? ""}'`);
+            return review;
+          };
+          if (sub === "start") {
+            const ruleRef = argv[2];
+            if (ruleRef === undefined || ruleRef.startsWith("--")) return fail(usage);
+            const branch = value("branch");
+            if (branch === undefined) return fail("--branch is required: the branch in the repository whose tip is --head");
+            const changeKey = value("change-key");
+            if (changeKey === undefined || !/^[^\s\x00-\x1f]{1,255}$/.test(changeKey)) {
+              return fail("--change-key is required: a key that stays the same across a change's candidates, such as its branch (no spaces, at most 255 characters)");
+            }
+            const patchId = value("patch-id");
+            if (patchId !== undefined && !/^[0-9a-f]{40,64}$/.test(patchId)) {
+              return fail("--patch-id must be a lowercase hex patch id");
+            }
+            return print(await startCommitReview(resolveRule(ruleRef), {
+              headSha: assertSha(value("head"), "head"),
+              baseSha: assertSha(value("base"), "base"),
+              branch,
+              changeKey,
+              patchId: patchId ?? null,
+            }));
+          }
+          if (sub === "show") {
+            let review = find(argv[2]);
+            const waitFlag = value("wait");
+            if (waitFlag !== undefined) {
+              const seconds = Number(waitFlag);
+              if (!Number.isInteger(seconds) || seconds < 0 || seconds > COMMIT_REVIEW_MAX_WAIT_SECONDS) {
+                return fail(`--wait must be a whole number of seconds from 0 to ${COMMIT_REVIEW_MAX_WAIT_SECONDS}`);
+              }
+              const deadline = Date.now() + seconds * 1000;
+              while (review.status === "running" && Date.now() < deadline) {
+                await sleep(Math.min(1000, deadline - Date.now()), watcherSignal);
+                review = commitReviews.get(review.id)!;
+              }
+            }
+            return print(review);
+          }
+          if (sub === "cancel") return print(await cancelCommitReview(find(argv[2])));
+          if (sub === undefined || sub === "list") {
+            const limit = Number(value("limit") ?? 20);
+            if (!Number.isInteger(limit) || limit < 1) return fail("--limit must be a positive whole number");
+            const reviews = commitReviews.list(limit);
+            if (json) return ok(JSON.stringify(reviews.map(commitReviewOutput), null, 2));
+            if (reviews.length === 0) return ok("No commit reviews yet.");
+            return ok(reviews.map(review =>
+              `${review.id}  ${review.status}  ${review.ruleName}  ${review.headSha.slice(0, 12)}  base ${review.baseSha.slice(0, 12)}`,
+            ).join("\n"));
+          }
+          return fail(usage);
+        }
 
         if (command === "status") {
           const values = await readSettings();
@@ -3392,7 +3906,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
 
         return fail(
-          "Usage: bb slopcop <rules|gates|runs|show|verify|check|dispatch|status> …\nRun `bb slopcop rules` or `bb slopcop gates` to list entries.",
+          "Usage: bb slopcop <rules|gates|runs|show|verify|check|dispatch|commit-review|status> …\nRun `bb slopcop rules` or `bb slopcop gates` to list entries.",
         );
       } catch (error) {
         return fail(error instanceof Error ? error.message : String(error));
@@ -3410,6 +3924,21 @@ export default async function plugin(bb: BbPluginApi) {
       } else {
         signal.addEventListener("abort", () => providerEnvDispose.abort(signal.reason), { once: true });
       }
+      // Commit reviews finish from BB thread state alone, so they do not wait
+      // for GitHub, PR recovery or polling.
+      const stopSweep = new AbortController();
+      const sweepSignal = AbortSignal.any([signal, stopSweep.signal]);
+      const sweeping = (async () => {
+        while (!sweepSignal.aborted) {
+          try {
+            await sweepCommitReviews();
+          } catch (error) {
+            if (sweepSignal.aborted) return;
+            bb.log.error(`commit review sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+          await sleep(COMMIT_SWEEP_MS, sweepSignal).catch(() => undefined);
+        }
+      })();
       try {
         const initial = await readSettings();
         gh = createGhClient(initial.ghPath);
@@ -3418,6 +3947,7 @@ export default async function plugin(bb: BbPluginApi) {
           bb.status.needsConfiguration(
             "`gh` is not authenticated on this machine. Run `gh auth login`, then reload the plugin.",
           );
+          await sweeping;
           return;
         }
         bb.log.info(`gh authenticated as ${ghLogin}`);
@@ -3444,6 +3974,9 @@ export default async function plugin(bb: BbPluginApi) {
         }
       } catch (error) {
         if (!signal.aborted) throw error;
+      } finally {
+        stopSweep.abort();
+        await sweeping;
       }
     },
   });

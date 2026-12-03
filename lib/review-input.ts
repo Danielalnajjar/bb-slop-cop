@@ -82,7 +82,6 @@ export async function buildReviewEnvironment(
   if (!pullRequest.headRefOid || !pullRequest.baseRefOid) {
     throw new Error("review input preparation requires captured head and base SHAs");
   }
-  const machine = await resolveReviewMachine(sdk, request);
   // The provider fetches a named `<remote>/<branch>` before `worktree add`,
   // but not a bare SHA, so a head pushed from another machine was an invalid
   // reference until something else fetched it. The prompt's input check still
@@ -90,10 +89,20 @@ export async function buildReviewEnvironment(
   const name = pullRequest.isCrossRepository || pullRequest.headRefName === ""
     ? pullRequest.headRefOid
     : `origin/${pullRequest.headRefName}`;
+  return pinnedReviewEnvironment(sdk, request, name);
+}
+
+/** A fresh built-in worktree started from `startPoint` on the rule's machine. */
+export async function pinnedReviewEnvironment(
+  sdk: BbPluginApi["sdk"],
+  request: ThreadRequest,
+  startPoint: string,
+): Promise<EnvironmentInput> {
+  const machine = await resolveReviewMachine(sdk, request);
   return {
     type: "provider",
     environmentProviderId: "git-worktree",
-    inputs: { branch: { kind: "named", name } },
+    inputs: { branch: { kind: "named", name: startPoint } },
     machine,
   };
 }
