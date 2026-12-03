@@ -62,39 +62,53 @@ export const reviewDeltaContract = defineRpcContract({
     ]),
   },
 });
+const commitFollowSchema = z.discriminatedUnion("kind", [
+  // The candidate is the prior change on the new base, byte for byte.
+  z.object({ kind: z.literal("unchanged"), tree: reviewSha }),
+  z.object({
+    kind: z.literal("fix"),
+    tree: reviewSha,
+    files: z.array(z.string().min(1)).min(1),
+    lines: z.number().int().nonnegative(),
+    /** Null when the patch is larger than an attachment; the reviewer reads it from Git. */
+    patchBase64: z.base64().nullable(),
+  }),
+  z.object({
+    kind: z.literal("full"),
+    reason: z.enum(["git_error", "history_changed", "base_conflict", "large_fix", "binary_fix", "unlisted_path"]),
+    detail: z.string(),
+  }),
+]);
+
 /**
- * A later candidate for a reviewed change: the prior head's change replayed
- * onto the new base gives `tree`; the candidate's difference from it is the fix.
+ * Everything a commit review needs from the review machine's checkout, which
+ * the review worktree is created from: head and base fetched and verified,
+ * the exact changed paths, the patch to attach, and, for a later candidate of
+ * a reviewed change, the fix since that review.
  */
-export const commitInterdiffContract = defineRpcContract({
-  commitInterdiff: {
+export const commitPrepareContract = defineRpcContract({
+  prepareCommitReview: {
     input: z.object({
       repo: z.string(),
       sourcePath: z.string(),
-      priorHead: reviewSha,
-      priorBase: reviewSha,
-      base: reviewSha,
       head: reviewSha,
+      base: reviewSha,
+      prior: z.object({ head: reviewSha, base: reviewSha }).nullable(),
       maxLines: z.number().int().nonnegative(),
     }),
     output: z.discriminatedUnion("kind", [
-      // The candidate is the prior change on the new base, byte for byte.
-      z.object({ kind: z.literal("unchanged"), tree: reviewSha }),
+      z.object({ kind: z.literal("refused"), detail: z.string() }),
       z.object({
-        kind: z.literal("fix"),
-        tree: reviewSha,
+        kind: z.literal("ready"),
         files: z.array(z.string().min(1)).min(1),
-        lines: z.number().int().nonnegative(),
-      }),
-      z.object({
-        kind: z.literal("full"),
-        reason: z.enum(["git_error", "history_changed", "base_conflict", "large_fix", "binary_fix"]),
-        detail: z.string(),
+        patchBase64: z.base64().nullable(),
+        follow: commitFollowSchema.nullable(),
       }),
     ]),
   },
 });
-export type CommitInterdiff = z.infer<typeof commitInterdiffContract.commitInterdiff.output>;
+export type CommitPreparation = z.infer<typeof commitPrepareContract.prepareCommitReview.output>;
+export type CommitFollow = z.infer<typeof commitFollowSchema>;
 
 /** A comparison the review can use: an attached patch, or one the reviewer reads itself. */
 export type ReviewDelta = Exclude<z.infer<typeof reviewDeltaContract.reviewDelta.output>, { kind: "miss" }>;

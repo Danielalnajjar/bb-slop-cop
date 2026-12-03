@@ -80,8 +80,10 @@ landing command), use `bb slopcop commit-review start <rule> --head <sha>
 --base <sha> --branch <branch> --change-key <key> --json`, then poll
 `bb slopcop commit-review show <id> --wait 120 --json` until `status` is
 `pass`, `findings` or `incomplete`. It posts nothing. The branch must point at
-the head in the rule's repository, and the base must be an ancestor of the
-head. Use the same `--change-key` for every candidate of one change. Later
+the head in the rule's repository, the base must be an ancestor of the head,
+and the rule's machine must have a checkout of the repository that can fetch
+both commits. The review is pinned to the head commit, and SlopCop, not the
+reviewer, lists its paths and produces its patch. Use the same `--change-key` for every candidate of one change. Later
 candidates then carry the verdict (pure rebase) or get a follow-up limited to
 the fix when the fix is 200 lines or fewer, instead of a new full review.
 Findings carry stable IDs in `findings` and `openMustFix`. See the README's

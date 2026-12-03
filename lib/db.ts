@@ -174,6 +174,7 @@ export const MIGRATIONS: string[] = [
      interdiff_tree TEXT,
      scope_note TEXT,
      files TEXT NOT NULL,
+     diff_delivery TEXT,
      status TEXT NOT NULL,
      verdict TEXT,
      findings TEXT NOT NULL,

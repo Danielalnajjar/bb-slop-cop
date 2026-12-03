@@ -410,16 +410,27 @@ bb slopcop commit-review list [--limit N]
 
 `start` refuses (exit 1, reason on stderr) before any thread starts unless:
 
-- both SHAs are full 40-character lowercase SHAs;
-- the rule is enabled and has an agent configuration;
+- both SHAs are full 40-character lowercase SHAs, and every flag has a value;
+- the rule is enabled and has an agent configuration on an existing machine
+  with a checkout of the project;
 - the branch exists in the rule's repository with its tip at `--head`;
-- GitHub's comparison shows that `--base` is an ancestor of `--head` and that the range changes at least one path;
-- the range changes fewer than 300 paths, the most GitHub lists.
+- on the review machine, in that checkout, whose `origin` must be the rule's
+  repository: head and base are present or fetch from `origin` by SHA, `--base`
+  is an ancestor of `--head`, and the range changes at least one path;
+- no changed path has a control character, quote, backslash, backtick, invalid
+  UTF-8 or leading or trailing whitespace, so the reviewer can list every path
+  verbatim.
 
-The branch is how the review worktree fetches the head: BB's worktree provider
-fetches only `origin/<branch>`, not a bare SHA or another ref namespace. Only a
-push with write access can create the branch, so a commit that exists only in a
-fork cannot be reviewed.
+The review machine, not the reviewer, lists the changed paths
+(`git diff --name-only --no-renames -z`) and produces the patch. The worktree is
+created at the head commit itself, so a later push to the branch does not
+change what is reviewed. The branch is still required: only a push with write
+access can create it, so a commit that exists only in a fork cannot be
+reviewed.
+
+The patch is attached to the review thread when it is 2 MiB or smaller
+(`diffDelivery: "attached"`). A larger patch is not attached; the reviewer is
+told to read it from Git in parts (`diffDelivery: "worktree"`).
 
 ### One full review per change
 
@@ -428,7 +439,7 @@ the branch it was given, because a squashed candidate's patch id changes with
 every fix. `--patch-id` is only recorded and returned. `start` compares the
 candidate with the latest `pass` or `findings` verdict for the same rule and
 key. It does this on the review machine, in the project checkout the worktree
-comes from: it replays the earlier candidate's change onto the new base
+comes from, fetching the earlier candidate from `origin` if needed: it replays the earlier candidate's change onto the new base
 (`git merge-tree --merge-base <old base> <new base> <old head>`). The new
 candidate's difference from that tree is the fix; changes from the base itself
 are excluded.
@@ -438,7 +449,7 @@ are excluded.
 | No earlier verdict for the key | `full` | Full review of `base..head` |
 | The fix is empty: the same change on a later base | `carried` | No thread. The earlier verdict and its open must-fix findings are recorded on this head and base. |
 | The fix changes 200 lines or fewer (added plus deleted, no binary files) | `follow-up` | The reviewer marks every earlier open must-fix finding `resolved` or `open` and checks only the fix, at the rule's follow-up bar. |
-| A larger or binary fix, a replay conflict, an earlier base that is not an ancestor of the new base, or no checkout on the review machine | `full` | Full review, with the reason in `scopeNote` |
+| A larger or binary fix, a replay conflict, an earlier base that is not an ancestor of the new base, an earlier candidate `origin` no longer has, or a fix path that cannot be listed | `full` | Full review, with the reason in `scopeNote` |
 
 A follow-up's marker names its prior review and the replay tree, and the
 reviewer must reproduce that tree, so the verdict cannot be applied to other
@@ -448,16 +459,22 @@ are not reviewed again; SlopCop's incremental PR reviews have the same limit.
 ### Result
 
 The reviewer gets the rule's prompt verbatim inside a wrapper. The wrapper
-pins the worktree to `--head`, requires `git diff --name-only --no-renames` to
-print exactly the paths SlopCop computed (the range, or the fix), and replaces
-posting with a result contract:
+requires the worktree to be at `--head` and clean, requires
+`git diff --name-only --no-renames` to print exactly the paths SlopCop listed
+(the range, or the fix), and replaces posting with a result contract. The
+final message must be, in order and with nothing else:
 
-- a first-line `SlopCop commit verdict: pass|findings`;
+- a first line `SlopCop commit verdict: pass|findings`;
 - for a follow-up, `## Earlier findings`;
-- `## Must-fix findings` (`None.` when there are none);
-- optional `## Notes`;
+- `## Must-fix findings` (bullets, or only `None.`);
+- optional `## Notes` (bullets, or only `None.`);
 - `## Reviewed files`;
-- a final `<!-- slopcop-commit:run=… head=… base=… [prior=… tree=…] verdict=… -->` marker.
+- a last line that is exactly
+  `<!-- slopcop-commit:run=… head=… base=… [prior=… tree=…] verdict=… -->`.
+
+Any other heading outside a code fence, text between the verdict line and the
+first section, an unclosed fence, a repeated or unknown marker field, or text
+after the marker makes the result `incomplete`.
 
 `show --json` reports `status`: `running`, `pass`, `findings` or
 `incomplete`. `verdict` is `pass` or `findings` only when all of these hold:
@@ -483,8 +500,15 @@ A caller lands only on `status == "pass"` with matching `headSha` and
 `baseSha`, or on its own override of every ID in `openMustFix`. `provider` is
 the review thread's provider. `model` is the rule's model, or the fallback
 model BB recorded (`modelSource: "fallback"`), and is null when the thread ran
-on another provider. A plugin reload does not lose a running review: on load,
-SlopCop records the verdict of a thread that finished in the meantime.
+on another provider.
+
+Every 15 seconds, independently of GitHub and the PR watcher, SlopCop reads
+the thread of every running commit review and records the verdict of one that
+ended without an event reaching it: a thread archived or deleted before its ID
+was bound, or one that finished while the plugin was not loaded. A start
+interrupted before binding its thread is matched to the thread by title, or
+recorded `incomplete` after two minutes with no thread. After five failed reads
+of a thread in a row, the review is `incomplete`.
 
 ## Deterministic check gates
 

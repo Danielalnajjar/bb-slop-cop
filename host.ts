@@ -1,7 +1,7 @@
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { execFile } from "node:child_process";
 import { readCodexMcpServerNames, resolveCodexAppServerLaunch, slopcopHostContract } from "./lib/codex-launch";
-import { computeCommitInterdiff } from "./lib/commit-interdiff";
+import { prepareCommitReview } from "./lib/commit-prepare";
 import { githubRepoOf, MAX_ATTACHED_PATCH_BYTES, REVIEW_GIT_OPTIONS, reviewSha } from "./lib/review-delta";
 
 class GitFailure extends Error {
@@ -161,8 +161,8 @@ export default experimental_defineHostEntry({
         return { kind: "miss", reason: "git_error", detail: error instanceof Error ? error.message : String(error) };
       }
     },
-    async commitInterdiff(input, context) {
-      return computeCommitInterdiff(input, AbortSignal.any([context.signal, context.lifecycle.signal]));
+    async prepareCommitReview(input, context) {
+      return prepareCommitReview(input, AbortSignal.any([context.signal, context.lifecycle.signal]));
     },
     async codexLaunchConfig(_input, context) {
       const signal = AbortSignal.any([context.signal, context.lifecycle.signal]);

@@ -3,8 +3,8 @@ import {
   buildCommitPrompt,
   commitMarker,
   parseCommitVerdict,
-  readCommitTarget,
   type CommitReview,
+  verifyCommitBranch,
 } from "./commit-review";
 import type { Rule } from "./types";
 
@@ -79,7 +79,15 @@ describe("parseCommitVerdict", () => {
     ["another base", message({ marker: commitMarker({ ...REVIEW, baseSha: "c".repeat(40) }, "pass") }), "names base"],
     ["an unknown verdict", message({ verdict: "clean" }), "marker verdict is clean"],
     ["no marker", message({ marker: "" }), "found 0"],
-    ["a marker that is not last", `${message()}\nThanks!`, "not the last line"],
+    ["a marker that is not last", `${message()}\nThanks!`, "the last line is not exactly the marker"],
+    ["text after the marker on its line", message().replace(/ -->$/, " --> ok"), "the last line is not exactly the marker"],
+    ["a repeated marker field", message({ marker: commitMarker(REVIEW, "pass").replace(" verdict=", ` head=${HEAD} verdict=`) }), "the marker repeats head"],
+    ["an unknown marker field", message({ marker: commitMarker(REVIEW, "pass").replace(" verdict=", " scope=all verdict=") }), "unexpected field 'scope=all'"],
+    ["an unexpected heading", message({ notes: ["None."] }).replace("## Notes", "## Summary"), "unexpected heading '## Summary'"],
+    ["an unexpected deeper heading", message().replace("## Reviewed files", "### Aside\n\n## Reviewed files"), "unexpected heading '### Aside'"],
+    ["text before the first section", message().replace("## Must-fix findings", "All good.\n\n## Must-fix findings"), "text between the verdict line and the first section"],
+    ["an unclosed code fence", message({ notes: ["- `src/a.ts:1` — **Example.** Like this:", "  ```"] }), "an unclosed code fence"],
+    ["prose in the notes", message({ notes: ["Looks fine overall."] }), "notes"],
     ["two markers", message({ notes: [commitMarker(REVIEW, "pass")] }), "found 2"],
     ["a path outside the range", message({ files: [...REVIEW.files, "src/c.ts"] }), "outside the range"],
     ["prose in the reviewed-files list", message({ files: REVIEW.files }).replace("- src/b.ts", "- src/b.ts\nAll reviewed."), "not a path bullet"],
@@ -170,64 +178,54 @@ describe("parseCommitVerdict for a follow-up", () => {
   });
 });
 
-describe("readCommitTarget", () => {
-  function github(overrides: { ref?: unknown; compare?: unknown } = {}) {
+describe("verifyCommitBranch", () => {
+  function github(ref?: unknown) {
     const calls: string[] = [];
     const request = async (_method: string, endpoint: string) => {
       calls.push(endpoint);
-      if (endpoint.includes("/git/ref/heads/")) {
-        return overrides.ref ?? { ref: "refs/heads/land-review/x-1", object: { sha: HEAD, type: "commit" } };
-      }
-      return overrides.compare ?? {
-        status: "ahead",
-        ahead_by: 1,
-        base_commit: { sha: BASE },
-        merge_base_commit: { sha: BASE },
-        files: [
-          { filename: "src/new.ts", previous_filename: "src/old.ts", status: "renamed" },
-          { filename: "src/copy.ts", previous_filename: "src/source.ts", status: "copied" },
-          { filename: "src/a.ts", status: "modified" },
-        ],
-      };
+      return ref ?? { ref: "refs/heads/land-review/x-1", object: { sha: HEAD, type: "commit" } };
     };
     return { calls, request: request as never };
   }
-  const target = { repo: "acme/widgets", headSha: HEAD, baseSha: BASE, branch: "land-review/x-1" };
+  const target = { repo: "acme/widgets", headSha: HEAD, branch: "land-review/x-1" };
 
-  it("returns every path the range changes, both sides of a rename", async () => {
+  it("accepts a branch whose tip is head, with one read", async () => {
     const { calls, request } = github();
-    await expect(readCommitTarget(request, target)).resolves.toEqual([
-      "src/a.ts", "src/copy.ts", "src/new.ts", "src/old.ts",
-    ]);
-    expect(calls).toEqual([
-      "repos/acme/widgets/git/ref/heads/land-review/x-1",
-      `repos/acme/widgets/compare/${BASE}...${HEAD}`,
-    ]);
+    await expect(verifyCommitBranch(request, target)).resolves.toBeUndefined();
+    expect(calls).toEqual(["repos/acme/widgets/git/ref/heads/land-review/x-1"]);
   });
 
   it.each([
-    ["a branch at another commit", { ref: { ref: "refs/heads/land-review/x-1", object: { sha: "c".repeat(40), type: "commit" } } }, "not head"],
-    ["a prefix match from GitHub's ref lookup", { ref: { ref: "refs/heads/land-review/x-10", object: { sha: HEAD, type: "commit" } } }, "was not found"],
-    ["a base that is not an ancestor", { compare: { status: "diverged", ahead_by: 1, base_commit: { sha: BASE }, merge_base_commit: { sha: "c".repeat(40) }, files: [] } }, "not an ancestor"],
-    ["an empty range", { compare: { status: "identical", ahead_by: 0, base_commit: { sha: BASE }, merge_base_commit: { sha: BASE }, files: [] } }, "adds no commits"],
-    ["a range GitHub cannot list in full", { compare: { status: "ahead", ahead_by: 1, base_commit: { sha: BASE }, merge_base_commit: { sha: BASE }, files: Array.from({ length: 300 }, (_, i) => ({ filename: `f${i}` })) } }, "300 or more"],
-    ["a range with commits but no file changes", { compare: { status: "ahead", ahead_by: 1, base_commit: { sha: BASE }, merge_base_commit: { sha: BASE }, files: [] } }, "changes no files"],
-  ])("refuses %s", async (_name, overrides, detail) => {
-    await expect(readCommitTarget(github(overrides).request, target)).rejects.toThrow(detail);
+    ["a branch at another commit", { ref: "refs/heads/land-review/x-1", object: { sha: "c".repeat(40), type: "commit" } }, "not head"],
+    ["a prefix match from GitHub's ref lookup", { ref: "refs/heads/land-review/x-10", object: { sha: HEAD, type: "commit" } }, "was not found"],
+    ["a ref to a tag object", { ref: "refs/heads/land-review/x-1", object: { sha: HEAD, type: "tag" } }, "was not found"],
+    ["GitHub's list answer for an ambiguous ref", [{ ref: "refs/heads/land-review/x-1", object: { sha: HEAD, type: "commit" } }], "was not found"],
+  ])("refuses %s", async (_name, ref, detail) => {
+    await expect(verifyCommitBranch(github(ref).request, target)).rejects.toThrow(detail);
   });
 
-  it("refuses a ref name in place of a branch", async () => {
-    await expect(readCommitTarget(github().request, { ...target, branch: "refs/land-review/x" })).rejects.toThrow("--branch");
+  it.each(["refs/heads/x", "origin/x", " "])("refuses %j in place of a branch name", async branch => {
+    const { calls, request } = github();
+    await expect(verifyCommitBranch(request, { ...target, branch })).rejects.toThrow("--branch");
+    expect(calls).toEqual([]);
   });
 });
 
 describe("buildCommitPrompt", () => {
   it("keeps the rule prompt verbatim and binds the result to run, head and base", () => {
     const review = { ...REVIEW, repo: "acme/widgets", branch: "land-review/x-1", mode: "full" } as CommitReview;
-    const prompt = buildCommitPrompt({ name: "pr-review", prompt: "  Flag money bugs.\n" } as Rule, review, null);
+    const prompt = buildCommitPrompt({ name: "pr-review", prompt: "  Flag money bugs.\n" } as Rule, review, null, "slopcop-commit_1.patch");
     expect(prompt).toContain("\nFlag money bugs.\n");
     expect(prompt).toContain(commitMarker(review, "pass"));
     expect(prompt).toContain(`git -c core.quotePath=false diff --name-only --no-renames ${BASE} ${HEAD}\` must print exactly 2 paths`);
+    expect(prompt).toContain("The attached `slopcop-commit_1.patch` must be readable");
     expect(prompt).not.toContain("gh api repos/");
+  });
+
+  it("sends the reviewer to Git when the patch was too large to attach", () => {
+    const review = { ...REVIEW, repo: "acme/widgets", branch: "land-review/x-1", mode: "full" } as CommitReview;
+    const prompt = buildCommitPrompt({ name: "pr-review", prompt: "Flag money bugs." } as Rule, review, null, null);
+    expect(prompt).toContain(`git diff --no-ext-diff --no-textconv ${BASE} ${HEAD} --`);
+    expect(prompt).not.toContain("attached");
   });
 });
