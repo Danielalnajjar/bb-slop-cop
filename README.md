@@ -417,12 +417,18 @@ bb slopcop commit-review list [--limit N]
 - on the review machine, in that checkout, whose `origin` must be the rule's
   repository: head and base are present or fetch from `origin` by SHA, `--base`
   is an ancestor of `--head`, and the range changes at least one path;
+- the checkout has no Git replacement refs (`refs/replace/`), which the review
+  worktree shares and which would show other contents there;
+- no other commit review for the same rule and `--change-key` is running;
 - no changed path has a control character, quote, backslash, backtick, invalid
   UTF-8 or leading or trailing whitespace, so the reviewer can list every path
   verbatim.
 
-The review machine, not the reviewer, lists the changed paths
-(`git diff --name-only --no-renames -z`) and produces the patch. The worktree is
+The review machine, not the reviewer, lists the changed paths and produces the
+patch. Every comparison, on the machine and in the reviewer's commands, uses
+`--no-renames --no-ext-diff --no-textconv --ignore-submodules=none`, so a
+user's diff config cannot hide a path (a submodule update, for example) from
+one side only. The worktree is
 created at the head commit itself, so a later push to the branch does not
 change what is reviewed. The branch is still required: only a push with write
 access can create it, so a commit that exists only in a fork cannot be
@@ -434,11 +440,14 @@ told to read it from Git in parts (`diffDelivery: "worktree"`).
 
 ### One full review per change
 
-`--change-key` names the change across its candidates. A landing command passes
+`--change-key` names the change across its candidates, and only one review
+per rule and key runs at a time, so the earlier verdict a candidate is compared
+with cannot change underneath it. A landing command passes
 the branch it was given, because a squashed candidate's patch id changes with
 every fix. `--patch-id` is only recorded and returned. `start` compares the
 candidate with the latest `pass` or `findings` verdict for the same rule and
-key. It does this on the review machine, in the project checkout the worktree
+key, given under the same prompt and agent request; after the rule's prompt or
+agent changes, the next candidate gets a full review. It does this on the review machine, in the project checkout the worktree
 comes from, fetching the earlier candidate from `origin` if needed: it replays the earlier candidate's change onto the new base
 (`git merge-tree --merge-base <old base> <new base> <old head>`). The new
 candidate's difference from that tree is the fix; changes from the base itself
@@ -447,7 +456,7 @@ are excluded.
 | Comparison | `mode` | What happens |
 |---|---|---|
 | No earlier verdict for the key | `full` | Full review of `base..head` |
-| The fix is empty: the same change on a later base | `carried` | No thread. The earlier verdict and its open must-fix findings are recorded on this head and base. |
+| The fix is empty: the same change on a later base | `carried` | No thread. The earlier verdict, its open must-fix findings and its body are recorded on this head and base, with `scopeNote` naming the review it was carried from. |
 | The fix changes 200 lines or fewer (added plus deleted, no binary files) | `follow-up` | The reviewer marks every earlier open must-fix finding `resolved` or `open` and checks only the fix, at the rule's follow-up bar. |
 | A larger or binary fix, a replay conflict, an earlier base that is not an ancestor of the new base, an earlier candidate `origin` no longer has, or a fix path that cannot be listed | `full` | Full review, with the reason in `scopeNote` |
 
@@ -489,11 +498,17 @@ check, a missing or malformed result, a path not listed, a failed, archived or
 deleted thread, a thread that never started, or a cancel. The first terminal
 status wins, so a late pass never overwrites a cancel.
 
+A follow-up settles each earlier finding as `- <id> — resolved — <reason>` or
+`- <id> — open — <reason>`; a missing reason or a state that is not exactly
+`resolved` or `open` makes the result `incomplete`.
+
 `findings` lists `{id, severity, state, path, title, text, raisedIn}`.
 SlopCop assigns IDs: `<review id>.F<n>` for must-fix findings and
 `<review id>.N<n>` for notes. An earlier finding keeps its ID through every
 follow-up and carry until a follow-up resolves it. `openMustFix` lists the
-open must-fix IDs, so a caller's override can name exactly what it waives.
+open must-fix IDs, so a caller's override can name exactly what it waives. It
+is `null` unless `status` is `pass` or `findings`: an incomplete review has no
+verdict to override.
 Notes never make a verdict `findings`.
 
 A caller lands only on `status == "pass"` with matching `headSha` and
@@ -506,9 +521,15 @@ Every 15 seconds, independently of GitHub and the PR watcher, SlopCop reads
 the thread of every running commit review and records the verdict of one that
 ended without an event reaching it: a thread archived or deleted before its ID
 was bound, or one that finished while the plugin was not loaded. A start
-interrupted before binding its thread is matched to the thread by title, or
-recorded `incomplete` after two minutes with no thread. After five failed reads
-of a thread in a row, the review is `incomplete`.
+interrupted before binding its thread, including by a plugin reload during
+spawn, is matched to the thread by title, or recorded `incomplete` after two
+minutes with no thread. Cancelling such a review stops the matched thread too. After five failed reads
+of a thread or its output in a row, the review is `incomplete`.
+
+SlopCop proves what the reviewer was given (the exact patch it produced, or the
+exact Git command for a larger one) and that the reviewer listed every changed
+path. It cannot prove the reviewer read every hunk; that is the trust placed in
+the rule's agent, as for PR reviews.
 
 ## Deterministic check gates
 

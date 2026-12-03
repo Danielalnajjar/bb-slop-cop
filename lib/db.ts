@@ -165,6 +165,7 @@ export const MIGRATIONS: string[] = [
      rule_name TEXT NOT NULL,
      repo TEXT NOT NULL,
      change_key TEXT NOT NULL,
+     policy TEXT NOT NULL,
      patch_id TEXT,
      head_sha TEXT NOT NULL,
      base_sha TEXT NOT NULL,
@@ -188,7 +189,7 @@ export const MIGRATIONS: string[] = [
      finished_at INTEGER
    )`,
   `CREATE INDEX IF NOT EXISTS idx_commit_reviews_thread ON commit_reviews(thread_id)`,
-  `CREATE INDEX IF NOT EXISTS idx_commit_reviews_change ON commit_reviews(rule_id, change_key, started_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_commit_reviews_change ON commit_reviews(rule_id, change_key, policy, started_at DESC)`,
 ];
 
 type Row = Record<string, unknown>;

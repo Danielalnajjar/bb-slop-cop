@@ -4,6 +4,7 @@
 // read losslessly, and the patch the reviewer receives is produced here.
 import { execFile } from "node:child_process";
 import {
+  COMMIT_DIFF_OPTIONS,
   type CommitFollow,
   type CommitPreparation,
   githubRepoOf,
@@ -72,12 +73,11 @@ export async function prepareCommitReview(
       "--no-prune", "--no-recurse-submodules", "--refmap=", "origin", commit]).then(() => true, () => false);
   };
   const paths = async (from: string, to: string) =>
-    (await run(["diff", "--name-only", "--no-renames", "-z", from, to, "--"])).stdout.split("\0").filter(path => path !== "").sort();
+    (await run(["diff", "--name-only", ...COMMIT_DIFF_OPTIONS, "-z", from, to, "--"])).stdout.split("\0").filter(path => path !== "").sort();
   /** The patch to attach, or null when it is larger than an attachment. */
   const patch = async (from: string, to: string) => {
     try {
-      const { stdout } = await runRaw(["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color",
-        "--no-renames", "--ignore-submodules=none", from, to, "--"], { maxBuffer: MAX_ATTACHED_PATCH_BYTES });
+      const { stdout } = await runRaw(["diff", "--binary", "--no-color", ...COMMIT_DIFF_OPTIONS, from, to, "--"], { maxBuffer: MAX_ATTACHED_PATCH_BYTES });
       return stdout.toString("base64");
     } catch (error) {
       if ((error as { oversize?: boolean }).oversize === true) return null;
@@ -90,6 +90,11 @@ export async function prepareCommitReview(
     const remote = await read(["remote", "get-url", "origin"]);
     if (githubRepoOf(remote)?.toLowerCase() !== input.repo.toLowerCase()) {
       return refused("the review machine's project checkout is not a clone of the review repository");
+    }
+    // Replacement refs are shared with the review worktree, where ordinary Git
+    // reads would show the replacement's contents instead of the commit's.
+    if (await read(["for-each-ref", "--count=1", "refs/replace/"]) !== "") {
+      return refused("the review machine's checkout has Git replacement refs (refs/replace/), so the review worktree would not show the commit's contents");
     }
     for (const commit of [head, base]) {
       if (!await present(commit)) return refused(`commit ${commit} is not available from origin on the review machine`);
@@ -129,7 +134,7 @@ export async function prepareCommitReview(
       if (tree === await read(["rev-parse", `${head}^{tree}`])) return { kind: "unchanged", tree };
 
       let lines = 0;
-      for (const row of (await read(["diff", "--numstat", "--no-renames", tree, head, "--"])).split("\n")) {
+      for (const row of (await read(["diff", "--numstat", ...COMMIT_DIFF_OPTIONS, tree, head, "--"])).split("\n")) {
         if (row === "") continue;
         const [added, deleted] = row.split("\t");
         if (added === "-" || deleted === "-") return full("binary_fix", "the fix changes a binary file");

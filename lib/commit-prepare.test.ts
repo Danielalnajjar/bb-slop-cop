@@ -151,6 +151,29 @@ describe("prepareCommitReview", () => {
     expect(await prepare(checkout, { head, base })).toMatchObject({ kind: "refused", detail: expect.stringContaining("cannot list verbatim") });
   });
 
+  it("lists and patches a submodule update even when the checkout's config hides submodules", async () => {
+    const { checkout, git, commit } = repos();
+    git("config", "diff.ignoreSubmodules", "all");
+    const base = commit(null, { "a.txt": "a\n" });
+    git("update-index", "--add", "--cacheinfo", `160000,${"1".repeat(40)},vendor/lib`);
+    git("commit", "-q", "-m", "gitlink");
+    const head = git("rev-parse", "HEAD");
+    const result = await prepare(checkout, { head, base });
+    expect(result).toMatchObject({ kind: "ready", files: ["vendor/lib"] });
+    expect(decode((result as { patchBase64: string }).patchBase64)).toContain(`+Subproject commit ${"1".repeat(40)}`);
+  });
+
+  it("refuses a checkout with replacement refs, which would show other contents in the worktree", async () => {
+    const { checkout, git, commit } = repos();
+    const base = commit(null, { "a.txt": "a\n" });
+    const head = commit(base, { "a.txt": "b\n" });
+    const decoy = commit(base, { "a.txt": "decoy\n" });
+    git("replace", head, decoy);
+    expect(await prepare(checkout, { head, base })).toMatchObject({
+      kind: "refused", detail: expect.stringContaining("replacement refs"),
+    });
+  });
+
   it("attaches nothing when the patch is larger than an attachment", async () => {
     const { checkout, commit } = repos();
     const base = commit(null, { "a.txt": "a\n" });
@@ -210,6 +233,19 @@ describe("prepareCommitReview against an earlier candidate", () => {
     const h2 = commit(b1, { "a.txt": lines(10).replace("line 3", "changed 3"), ...extra });
     expect(await prepare(checkout, { head: h2, base: b1, prior: { head: h1, base: b1 } }, maxLines)).toMatchObject({
       kind: "ready", follow: { kind: "full", reason },
+    });
+  });
+
+  it("counts a submodule update in the fix even when the checkout's config hides submodules", async () => {
+    const { checkout, git, commit } = repos();
+    git("config", "diff.ignoreSubmodules", "all");
+    const b1 = commit(null, { "a.txt": "a\n" });
+    const h1 = commit(b1, { "a.txt": "b\n" });
+    git("update-index", "--add", "--cacheinfo", `160000,${"1".repeat(40)},vendor/lib`);
+    git("commit", "-q", "-m", "gitlink");
+    const h2 = git("rev-parse", "HEAD");
+    expect(await prepare(checkout, { head: h2, base: b1, prior: { head: h1, base: b1 } })).toMatchObject({
+      kind: "ready", follow: { kind: "fix", files: ["vendor/lib"], lines: 1 },
     });
   });
 

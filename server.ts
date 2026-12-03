@@ -4,6 +4,7 @@
 // draft -> ready-for-review edge, matches PRs against enabled rules, and spawns
 // a review thread per match. When that thread goes idle, SlopCop verifies the
 // outcome against GitHub itself rather than trusting the agent's transcript.
+import { createHash } from "node:crypto";
 import {
   defineRpcContract,
   type BbPluginApi,
@@ -2496,6 +2497,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   /** Commit reviews this process is still starting; the sweep leaves them alone. */
   const commitStarting = new Set<string>();
+  const commitKeysStarting = new Set<string>();
 
   /** The provider and model that actually ran the review, as far as BB records them. */
   async function commitReviewer(review: CommitReview): Promise<{
@@ -2582,10 +2584,29 @@ export default async function plugin(bb: BbPluginApi) {
     return { hostId: machine.hostId, path: source.path };
   }
 
-  async function startCommitReview(
-    rule: Rule,
-    target: { headSha: string; baseSha: string; branch: string; changeKey: string; patchId: string | null },
-  ): Promise<CommitReview> {
+  type CommitTarget = { headSha: string; baseSha: string; branch: string; changeKey: string; patchId: string | null };
+
+  /**
+   * One review lifecycle per rule and change key at a time, so a candidate's
+   * earlier verdict cannot change between choosing it and recording this one.
+   */
+  async function startCommitReview(rule: Rule, target: CommitTarget): Promise<CommitReview> {
+    const key = JSON.stringify([rule.id, target.changeKey]);
+    const active = commitReviews.listRunning().find(review => review.ruleId === rule.id && review.changeKey === target.changeKey);
+    if (active !== undefined || commitKeysStarting.has(key)) {
+      throw new Error(`a commit review for change key '${target.changeKey}' is already running${
+        active === undefined ? "" : ` (${active.id})`
+      }; wait for its verdict or cancel it`);
+    }
+    commitKeysStarting.add(key);
+    try {
+      return await startCommitReviewOnce(rule, target);
+    } finally {
+      commitKeysStarting.delete(key);
+    }
+  }
+
+  async function startCommitReviewOnce(rule: Rule, target: CommitTarget): Promise<CommitReview> {
     if (!rule.enabled) throw new Error(`rule '${rule.name}' is disabled`);
     const request = rule.request;
     if (request === null) {
@@ -2594,7 +2615,9 @@ export default async function plugin(bb: BbPluginApi) {
     if (ghLogin === null) throw new Error("SlopCop's gh is not authenticated; see `bb slopcop status`");
     const ghRequest: GhClient["request"] = (...args) => waitForWork(() => gh.request(...args));
     await verifyCommitBranch(ghRequest, { repo: rule.repo, headSha: target.headSha, branch: target.branch });
-    const latest = commitReviews.latestVerdict(rule.id, target.changeKey);
+    // A verdict carries, or is followed up, only under the prompt and agent it was given under.
+    const policy = createHash("sha256").update(JSON.stringify({ prompt: rule.prompt, request })).digest("hex").slice(0, 32);
+    const latest = commitReviews.latestVerdict(rule.id, target.changeKey, policy);
     const prior = latest !== null && latest.repo === rule.repo ? latest : null;
     const source = await commitReviewSource(request);
     let prepared: CommitPreparation;
@@ -2619,6 +2642,7 @@ export default async function plugin(bb: BbPluginApi) {
       ruleName: rule.name,
       repo: rule.repo,
       ...target,
+      policy,
       mode,
       priorReviewId: mode === "full" ? null : prior!.id,
       interdiffTree: follow?.kind === "fix" || follow?.kind === "unchanged" ? follow.tree : null,
@@ -2645,8 +2669,8 @@ export default async function plugin(bb: BbPluginApi) {
         status: prior!.status,
         verdict: prior!.verdict,
         findings: openMustFix(prior!),
-        body: `Carried from ${prior!.id}: this candidate is that review's change on base ${target.baseSha}, unchanged.` +
-          (prior!.body === null ? "" : `\n\n${prior!.body}`),
+        scopeNote: `carried from ${prior!.id}: the same change on base ${target.baseSha}`,
+        body: prior!.body,
         provider: prior!.provider,
         model: prior!.model,
         modelSource: prior!.modelSource,
@@ -2704,6 +2728,9 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return commitReviews.get(review.id)!;
     } catch (error) {
+      // On shutdown a spawn may still create the thread; the next load's sweep
+      // binds it by title or records the review incomplete.
+      if (watcherSignal?.aborted === true) throw error;
       const detail = `the review did not start: ${error instanceof Error ? error.message : String(error)}`;
       commitReviews.finish(review.id, { status: "incomplete", detail, body: null }, {
         provider: null,
@@ -2727,7 +2754,11 @@ export default async function plugin(bb: BbPluginApi) {
     const current = commitReviews.get(review.id)!;
     if (!won) throw new Error(`commit review ${review.id} already finished: ${current.status}`);
     announce();
-    await cleanUpCommitThread(current.threadId, true);
+    if (current.threadId !== null) await cleanUpCommitThread(current.threadId, true);
+    else if (!commitStarting.has(review.id)) {
+      // A start interrupted before binding may still have created the thread.
+      for (const orphan of await findCommitThreads(review.id)) await cleanUpCommitThread(orphan, true);
+    }
     return current;
   }
 
@@ -2769,6 +2800,11 @@ export default async function plugin(bb: BbPluginApi) {
           if (matches.length === 1) {
             threadId = matches[0]!;
             commitReviews.setThread(review.id, threadId);
+            if (commitReviews.get(review.id)?.status !== "running") {
+              // Cancelled while the thread was being looked up.
+              await cleanUpCommitThread(threadId, true);
+              continue;
+            }
           } else {
             if (matches.length > 1 || Date.now() - review.startedAt > COMMIT_UNSTARTED_GRACE_MS) {
               await finishCommitReview(review, null, matches.length > 1
@@ -2786,10 +2822,13 @@ export default async function plugin(bb: BbPluginApi) {
           deletedAt?: number | null;
           queuedMessageCount?: number;
         };
-        commitReadFailures.delete(review.id);
         const outcome = reviewThreadOutcome(thread);
-        if (outcome.kind === "running" || (thread.queuedMessageCount ?? 0) > 0) continue;
+        if (outcome.kind === "running" || (thread.queuedMessageCount ?? 0) > 0) {
+          commitReadFailures.delete(review.id);
+          continue;
+        }
         if (outcome.kind === "finished") {
+          // The failure count resets only once the output was read too.
           const output = (await waitForWork(() => bb.sdk.threads.output({ threadId: threadId! }))).output;
           await finishCommitReview(bound, output, null);
           continue;
@@ -2826,7 +2865,8 @@ export default async function plugin(bb: BbPluginApi) {
       status: review.status,
       verdict: review.verdict,
       findings: review.findings,
-      openMustFix: openMustFix(review).map(finding => finding.id),
+      // Only a verdict has open findings to override; an incomplete review has none to name.
+      openMustFix: review.status === "pass" || review.status === "findings" ? openMustFix(review).map(finding => finding.id) : null,
       body: review.body,
       detail: review.detail,
       threadId: review.threadId,
@@ -2845,9 +2885,9 @@ export default async function plugin(bb: BbPluginApi) {
       `${review.id}  ${review.status}  ${review.mode}  ${review.ruleName}  ${review.repo}  change ${review.changeKey}`,
       `head ${review.headSha}  base ${review.baseSha}  (${review.files.length} paths, branch ${review.branch})`,
       ...(review.priorReviewId === null ? [] : [`follows: ${review.priorReviewId}`]),
-      ...(review.scopeNote === null ? [] : [`full review: ${review.scopeNote}`]),
+      ...(review.scopeNote === null ? [] : [`scope: ${review.scopeNote}`]),
       ...(review.diffDelivery === "worktree" ? ["diff: too large to attach; the reviewer read it from Git"] : []),
-      ...openMustFix(review).map(finding => `open must-fix ${finding.id}: ${finding.title ?? finding.text.split("\n")[0]}`),
+      ...(review.status === "incomplete" ? [] : openMustFix(review)).map(finding => `open must-fix ${finding.id}: ${finding.title ?? finding.text.split("\n")[0]}`),
       `reviewer: ${review.provider ?? "unknown"} ${review.model ?? ""}${review.modelSource === "fallback" ? " (fallback)" : ""}`.trimEnd(),
       ...(review.threadId === null ? [] : [`thread: ${review.threadId}`]),
       ...(review.detail === null ? [] : [`detail: ${review.detail}`]),

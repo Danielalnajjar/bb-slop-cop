@@ -100,11 +100,13 @@ async function setup(options: { tip?: string; prepare?: Prepare } = {}) {
   await plugin(host.bb);
   const service = harness.behavior.runService("watcher");
   await vi.advanceTimersByTimeAsync(0);
-  await harness.behavior.callRpc("saveRule", { id: null, rule: {
-    name: "pr-review", repo: "acme/widgets", triggers: ["manual"], prompt: "Flag money bugs.",
+  const ruleInput = (prompt: string) => ({
+    name: "pr-review", repo: "acme/widgets", triggers: ["manual"], prompt,
     request: { projectId: "project", providerId: "codex", model: "gpt-test",
       environment: { type: "host", hostId: "host_a", workspace: { type: "project-checkout" } } },
-  } });
+  });
+  const saved = await harness.behavior.callRpc("saveRule", { id: null, rule: ruleInput("Flag money bugs.") }) as { rule: { id: string } };
+  const editPrompt = (prompt: string) => harness.behavior.callRpc("saveRule", { id: saved.rule.id, rule: ruleInput(prompt) });
   const cli = async (...argv: string[]) => harness.behavior.runCli(["commit-review", ...argv]);
   const startArgs = (key = "feature-x") =>
     ["start", "pr-review", "--head", HEAD, "--base", BASE, "--branch", BRANCH, "--change-key", key];
@@ -138,7 +140,7 @@ async function setup(options: { tip?: string; prepare?: Prepare } = {}) {
     await service.done;
     await harness.lifecycle.dispose();
   };
-  return { ...host, gh, cli, startArgs, start, show, idle, spawnArgs, promptOf, stop };
+  return { ...host, service, gh, cli, startArgs, start, show, idle, spawnArgs, promptOf, stop, editPrompt };
 }
 
 afterEach(() => {
@@ -201,7 +203,7 @@ describe("commit reviews", () => {
       const started = await t.start();
       expect(started).toMatchObject({ diffDelivery: "worktree" });
       expect(t.spawnArgs(0).input).toBeUndefined();
-      expect(t.promptOf(0)).toContain(`git diff --no-ext-diff --no-textconv ${BASE} ${HEAD} --`);
+      expect(t.promptOf(0)).toContain(`diff --binary --no-renames --no-ext-diff --no-textconv --ignore-submodules=none ${BASE} ${HEAD} --`);
       expect(t.harness.inspection.sdk.callsTo("projects.attachments.upload")).toEqual([]);
     } finally {
       await t.stop();
@@ -259,7 +261,7 @@ describe("commit reviews", () => {
       const { id } = await t.start();
       await t.idle(verdict(id, "pass", ["src/a.ts"]));
       expect(await t.show(id)).toMatchObject({
-        status: "incomplete", verdict: null,
+        status: "incomplete", verdict: null, openMustFix: null,
         detail: "the review did not cover 1 of 2 changed paths: src/b.ts",
       });
     } finally {
@@ -372,6 +374,59 @@ describe("commit reviews", () => {
       expect(t.harness.inspection.sdk.callsTo("threads.archive")).toEqual([[{ threadId: THREAD }]]);
     } finally {
       await t.stop();
+    }
+  });
+
+  it("runs one review per change key at a time", async () => {
+    const t = await setup();
+    try {
+      const first = await t.start();
+      const second = await t.cli(...t.startArgs());
+      expect(second.exitCode).toBe(1);
+      expect(second.stderr).toContain(`already running (${first.id})`);
+      expect(await t.start("other-key")).toMatchObject({ status: "running" });
+      expect((await t.cli("cancel", first.id)).exitCode).toBe(0);
+      expect(await t.start()).toMatchObject({ status: "running" });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("refuses a second start for a change key while the first is still preparing", async () => {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const t = await setup({ prepare: async () => {
+      await held;
+      return READY;
+    } });
+    try {
+      const first = t.cli(...t.startArgs(), "--json");
+      await vi.advanceTimersByTimeAsync(0);
+      const second = await t.cli(...t.startArgs());
+      expect(second.exitCode).toBe(1);
+      expect(second.stderr).toContain("already running;");
+      release();
+      expect(JSON.parse((await first).stdout ?? "")).toMatchObject({ status: "running" });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("leaves a start interrupted by shutdown running, for the next load's sweep", async () => {
+    const t = await setup();
+    t.harness.inspection.sdk.stub("threads.spawn", () => new Promise(() => undefined));
+    const starting = t.cli(...t.startArgs(), "--json");
+    await vi.advanceTimersByTimeAsync(0);
+    const [review] = JSON.parse((await t.cli("list", "--json")).stdout ?? "") as { id: string }[];
+    t.service.controller.abort();
+    await t.service.done;
+    try {
+      expect((await starting).exitCode).toBe(1);
+      expect(JSON.parse((await t.cli("show", review!.id, "--json")).stdout ?? "")).toMatchObject({ status: "running", threadId: null });
+    } finally {
+      await t.harness.lifecycle.dispose();
     }
   });
 
@@ -566,7 +621,7 @@ describe("later candidates for the same change", () => {
       const third = await t.start();
       expect(third).toMatchObject({ mode: "follow-up", priorReviewId: second.id, diffDelivery: "worktree" });
       expect(t.promptOf(2)).toContain(`- ${priorId}.F1 — `);
-      expect(t.promptOf(2)).toContain(`git diff --no-ext-diff --no-textconv ${TREE} ${HEAD} --`);
+      expect(t.promptOf(2)).toContain(`diff --binary --no-renames --no-ext-diff --no-textconv --ignore-submodules=none ${TREE} ${HEAD} --`);
     } finally {
       await t.stop();
     }
@@ -578,7 +633,8 @@ describe("later candidates for the same change", () => {
       const priorId = await firstFindings(t);
       const follow = await t.start();
       await t.idle(verdict(follow.id, "pass", ["src/a.ts"], { prior: priorId, earlier: ["None."] }));
-      expect(await t.show(follow.id)).toMatchObject({ status: "incomplete", verdict: null });
+      // Nothing settled the earlier finding, and an incomplete review offers no IDs to override.
+      expect(await t.show(follow.id)).toMatchObject({ status: "incomplete", verdict: null, openMustFix: null });
     } finally {
       await t.stop();
     }
@@ -593,6 +649,34 @@ describe("later candidates for the same change", () => {
       await firstFindings(t);
       expect(await t.start()).toMatchObject({ mode: "full", priorReviewId: null, scopeNote: note, filesChanged: 2, diffDelivery: "attached" });
       expect(t.promptOf(1)).not.toContain("Previous verified head");
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("carries the earliest review body unchanged through repeated carries", async () => {
+    const t = await setup({ prepare: preparing({ kind: "unchanged", tree: TREE }) });
+    try {
+      const priorId = await firstFindings(t);
+      const original = (await t.show(priorId)).body;
+      const first = await t.start();
+      const second = await t.start();
+      expect(await t.show(second.id)).toMatchObject({
+        mode: "carried", priorReviewId: first.id, body: original,
+        scopeNote: `carried from ${first.id}: the same change on base ${BASE}`,
+      });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("reviews in full after the rule's prompt changed", async () => {
+    const t = await setup({ prepare: preparing({ kind: "unchanged", tree: TREE }) });
+    try {
+      await firstFindings(t);
+      await t.editPrompt("Flag money and auth bugs.");
+      expect(await t.start()).toMatchObject({ mode: "full", priorReviewId: null, status: "running" });
+      expect(t.harness.inspection.experimental_hostRpcCalls[1]).toMatchObject({ input: { prior: null } });
     } finally {
       await t.stop();
     }
@@ -625,7 +709,7 @@ describe("later candidates for the same change", () => {
 describe("commit review sweep", () => {
   function row(overrides: Partial<CommitReview>): CommitReview {
     return {
-      id: "commit_x", ruleId: "rule_1", ruleName: "pr-review", repo: "acme/widgets", changeKey: "feature-x",
+      id: "commit_x", ruleId: "rule_1", ruleName: "pr-review", repo: "acme/widgets", changeKey: "feature-x", policy: "p",
       patchId: null, headSha: HEAD, baseSha: BASE, branch: BRANCH, mode: "full", priorReviewId: null,
       interdiffTree: null, scopeNote: null, files: FILES, diffDelivery: "attached", status: "running",
       verdict: null, findings: [], body: null, detail: null, threadId: null, provider: "codex",
@@ -692,6 +776,105 @@ describe("commit review sweep", () => {
       service.controller.abort();
       await service.done;
       await harness.lifecycle.dispose();
+    }
+  });
+
+  async function sweepHost(stubs: (sdk: ReturnType<typeof createFakePluginHost>["harness"]["inspection"]["sdk"]) => void) {
+    vi.useFakeTimers();
+    ghLoggedOut();
+    const host = createFakePluginHost({ settings: { pollSeconds: 15 } });
+    const { sdk } = host.harness.inspection;
+    sdk.stub("threads.queue.list", () => []);
+    sdk.stub("threads.archive", () => ({ ok: true }));
+    sdk.stub("threads.stop", () => ({ ok: true }));
+    sdk.stub("threads.events.list", () => []);
+    sdk.stub("threads.list", () => []);
+    stubs(sdk);
+    const store = createCommitReviewStore(host.bb.storage.database() as never);
+    await plugin(host.bb);
+    const service = () => host.harness.behavior.runService("watcher");
+    return { host, sdk, store, service };
+  }
+
+  it("records incomplete after repeated failures to read a finished thread's output", async () => {
+    const { host, store, service } = await sweepHost(sdk => {
+      sdk.stub("threads.get", ({ threadId }) => makeThreadResponse({ id: threadId, status: "idle", providerId: "codex" }));
+      sdk.stub("threads.output", () => {
+        throw new Error("output unavailable");
+      });
+    });
+    store.insert(row({ id: "commit_mute", threadId: "thr_mute" }));
+    const running = service();
+    try {
+      await vi.advanceTimersByTimeAsync(4 * 15_000);
+      expect(store.get("commit_mute")).toMatchObject({ status: "incomplete", detail: "SlopCop could not read the review thread: output unavailable" });
+    } finally {
+      running.controller.abort();
+      await running.done;
+      await host.harness.lifecycle.dispose();
+    }
+  });
+
+  it("counts only consecutive read failures while a thread keeps running", async () => {
+    let reads = 0;
+    const { host, store, service } = await sweepHost(sdk => {
+      sdk.stub("threads.get", ({ threadId }) => {
+        // Four failures, one good read, then four more failures.
+        if (++reads !== 5) throw new Error("BB busy");
+        return makeThreadResponse({ id: threadId, status: "running", providerId: "codex" });
+      });
+    });
+    store.insert(row({ id: "commit_slow", threadId: "thr_slow" }));
+    const running = service();
+    try {
+      await vi.advanceTimersByTimeAsync(8 * 15_000);
+      expect(reads).toBe(9);
+      expect(store.get("commit_slow")).toMatchObject({ status: "running" });
+    } finally {
+      running.controller.abort();
+      await running.done;
+      await host.harness.lifecycle.dispose();
+    }
+  });
+
+  it("stops the thread of an interrupted start when it is cancelled before binding", async () => {
+    const { host, sdk, store } = await sweepHost(sdk => {
+      sdk.stub("threads.list", () => [
+        makeThreadResponse({ id: "thr_late", originPluginId: host.bb.pluginId, title: "SlopCop commit: pr-review — aaaaaaaaaaaa [commit_late]" }),
+      ] as never);
+    });
+    store.insert(row({ id: "commit_late", threadId: null }));
+    // No watcher runs, so only the cancel can find the thread.
+    try {
+      const cancelled = await host.harness.behavior.runCli(["commit-review", "cancel", "commit_late"]);
+      expect(cancelled.exitCode).toBe(0);
+      expect(sdk.callsTo("threads.stop")).toEqual([[{ threadId: "thr_late" }]]);
+      expect(sdk.callsTo("threads.archive")).toEqual([[{ threadId: "thr_late" }]]);
+    } finally {
+      await host.harness.lifecycle.dispose();
+    }
+  });
+
+  it("stops a thread the sweep binds after a cancel won", async () => {
+    let store!: ReturnType<typeof createCommitReviewStore>;
+    const { host, sdk, service, store: s } = await sweepHost(sdk => {
+      sdk.stub("threads.list", () => {
+        // A cancel lands while the sweep is looking the thread up.
+        store.finish("commit_race", { status: "incomplete", detail: "cancelled by caller", body: null }, { provider: null, model: null, modelSource: null });
+        return [makeThreadResponse({ id: "thr_race", originPluginId: host.bb.pluginId, title: "SlopCop commit: pr-review — aaaaaaaaaaaa [commit_race]" })] as never;
+      });
+    });
+    store = s;
+    store.insert(row({ id: "commit_race", threadId: null }));
+    const running = service();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.get("commit_race")).toMatchObject({ status: "incomplete", detail: "cancelled by caller", threadId: "thr_race" });
+      expect(sdk.callsTo("threads.stop")).toEqual([[{ threadId: "thr_race" }]]);
+    } finally {
+      running.controller.abort();
+      await running.done;
+      await host.harness.lifecycle.dispose();
     }
   });
 

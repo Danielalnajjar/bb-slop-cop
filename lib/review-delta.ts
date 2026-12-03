@@ -15,6 +15,13 @@ export const REVIEW_GIT_OPTIONS = [
 ] as const;
 
 /** The `owner/repo` a GitHub remote URL names, or null for any other remote. */
+/**
+ * The one comparison every commit-review diff uses, on the host and in the
+ * reviewer's worktree: no renames, no external or textconv drivers, and
+ * submodule changes always shown, whatever the user's diff config says.
+ */
+export const COMMIT_DIFF_OPTIONS = ["--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none"] as const;
+
 export function githubRepoOf(remote: string): string | null {
   return /^(?:git@github\.com:|(?:ssh:\/\/git@github\.com|https:\/\/github(?:\.com|\.int\.exe\.xyz))\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(remote)?.[1] ?? null;
 }

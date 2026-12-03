@@ -160,17 +160,25 @@ describe("parseCommitVerdict for a follow-up", () => {
 
   it.each([
     ["an earlier finding left out", followUp("pass", ["- commit_1.F1 — resolved — ok"]), "not settled: commit_0.F2"],
-    ["an earlier finding listed twice", followUp("pass", ["- commit_1.F1 — resolved", "- commit_1.F1 — resolved", "- commit_0.F2 — resolved"]), "listed twice"],
-    ["an unknown finding ID", followUp("pass", ["- commit_9.F1 — resolved", "- commit_1.F1 — resolved", "- commit_0.F2 — resolved"]), "unknown finding commit_9.F1"],
-    ["an earlier finding without a state", followUp("pass", ["- commit_1.F1 — fixed", "- commit_0.F2 — resolved"]), "not marked resolved or open"],
-    ["a pass with an earlier finding still open", followUp("pass", ["- commit_1.F1 — open — no", "- commit_0.F2 — resolved"]), "pass verdict with 1 open"],
+    ["an earlier finding listed twice", followUp("pass", ["- commit_1.F1 — resolved — a", "- commit_1.F1 — resolved — b", "- commit_0.F2 — resolved — c"]), "listed twice"],
+    ["an unknown finding ID", followUp("pass", ["- commit_9.F1 — resolved — a", "- commit_1.F1 — resolved — b", "- commit_0.F2 — resolved — c"]), "unknown finding commit_9.F1"],
+    ["an earlier finding without a state", followUp("pass", ["- commit_1.F1 — fixed", "- commit_0.F2 — resolved — fixed"]), "not marked resolved or open"],
+    ["a pass with an earlier finding still open", followUp("pass", ["- commit_1.F1 — open — no", "- commit_0.F2 — resolved — fixed"]), "pass verdict with 1 open"],
+    ["a state with no reason", followUp("pass", ["- commit_1.F1 — resolved", "- commit_0.F2 — resolved — b"]), "not marked resolved or open: commit_1.F1 — resolved"],
+    ["a questioned state", followUp("pass", ["- commit_1.F1 — resolved? No; I did not check.", "- commit_0.F2 — resolved — b"]), "not marked resolved or open: commit_1.F1 — resolved?"],
+    ["a state word run on", followUp("pass", ["- commit_1.F1 — resolvedish — b", "- commit_0.F2 — resolved — b"]), "not marked resolved or open"],
     ["a missing earlier-findings section", followUp("pass", []).replace("## Earlier findings\n", ""), "earlier-findings section is missing"],
-    ["another replay tree", followUp("pass", ["- commit_1.F1 — resolved", "- commit_0.F2 — resolved"]).replace(`tree=${TREE}`, `tree=${"e".repeat(40)}`), "names tree"],
-    ["another prior review", followUp("pass", ["- commit_1.F1 — resolved", "- commit_0.F2 — resolved"]).replace("prior=commit_1", "prior=commit_8"), "names prior commit_8"],
+    ["another replay tree", followUp("pass", ["- commit_1.F1 — resolved — a", "- commit_0.F2 — resolved — b"]).replace(`tree=${TREE}`, `tree=${"e".repeat(40)}`), "names tree"],
+    ["another prior review", followUp("pass", ["- commit_1.F1 — resolved — a", "- commit_0.F2 — resolved — b"]).replace("prior=commit_1", "prior=commit_8"), "names prior commit_8"],
   ])("refuses %s", (_name, body, detail) => {
     const outcome = parseCommitVerdict(body, FOLLOW, EARLIER);
     expect(outcome.status).toBe("incomplete");
     expect((outcome as { detail: string }).detail).toContain(detail);
+  });
+
+  it("accepts a reason continued on the next line", () => {
+    const body = followUp("pass", ["- commit_1.F1 — resolved —", "  charges once now", "- commit_0.F2 — resolved: fixed"]);
+    expect(parseCommitVerdict(body, FOLLOW, EARLIER).status).toBe("pass");
   });
 
   it("accepts None. when there were no earlier must-fix findings", () => {
@@ -217,7 +225,9 @@ describe("buildCommitPrompt", () => {
     const prompt = buildCommitPrompt({ name: "pr-review", prompt: "  Flag money bugs.\n" } as Rule, review, null, "slopcop-commit_1.patch");
     expect(prompt).toContain("\nFlag money bugs.\n");
     expect(prompt).toContain(commitMarker(review, "pass"));
-    expect(prompt).toContain(`git -c core.quotePath=false diff --name-only --no-renames ${BASE} ${HEAD}\` must print exactly 2 paths`);
+    expect(prompt).toContain(`git -c core.quotePath=false diff --name-only --no-renames --no-ext-diff --no-textconv --ignore-submodules=none ${BASE} ${HEAD}\` must print exactly 2 paths`);
+    expect(prompt).toContain("`git for-each-ref refs/replace/` must produce no output");
+    expect(prompt).toContain(`git --no-replace-objects -c merge.conflictStyle=merge -c merge.renames=true -c merge.directoryRenames=conflict show ${HEAD}:PATH`);
     expect(prompt).toContain("The attached `slopcop-commit_1.patch` must be readable");
     expect(prompt).not.toContain("gh api repos/");
   });
@@ -225,7 +235,8 @@ describe("buildCommitPrompt", () => {
   it("sends the reviewer to Git when the patch was too large to attach", () => {
     const review = { ...REVIEW, repo: "acme/widgets", branch: "land-review/x-1", mode: "full" } as CommitReview;
     const prompt = buildCommitPrompt({ name: "pr-review", prompt: "Flag money bugs." } as Rule, review, null, null);
-    expect(prompt).toContain(`git diff --no-ext-diff --no-textconv ${BASE} ${HEAD} --`);
+    expect(prompt).toContain(`diff --binary --no-renames --no-ext-diff --no-textconv --ignore-submodules=none ${BASE} ${HEAD} --`);
+    expect(prompt).toContain("`git --no-replace-objects ");
     expect(prompt).not.toContain("attached");
   });
 });
