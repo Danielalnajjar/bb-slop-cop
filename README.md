@@ -236,7 +236,7 @@ Two consequences worth knowing:
 | `bb slopcop show [run-id]` | A run and the review body it produced |
 | `bb slopcop verify [run-id]` | Re-check a finished live run against GitHub and complete its merge-box check (not a cancelled one: a verdict would dedupe the PR away from its re-review) |
 | `bb slopcop status` | gh auth, watched repos, poll interval |
-| `bb slopcop commit-review start\|show\|cancel\|list` | Review an exact commit range with no pull request — see [Commit reviews](#commit-reviews) |
+| `bb slopcop commit-review start\|show\|cancel\|list` | Review an exact commit candidate with no pull request — see [Commit reviews](#commit-reviews) |
 
 Plugin settings: `defaultThreadSection` accepts a BB thread section name or ID.
 SlopCop fails a run with a clear error if that section no longer exists. `botGhPath`
@@ -396,49 +396,95 @@ general machine command access, not a per-PR authorization boundary.
 ## Commit reviews
 
 A caller that lands commits without a pull request, such as a landing command,
-can ask a rule to review one exact range and read back a verdict. It reuses the
-rule's agent configuration and prompt and posts nothing: no comment, no Check,
-no run row, and no dedupe against the rule's PR reviews.
+can ask a rule to review one exact candidate and read back a verdict. It reuses
+the rule's agent configuration and prompt and posts nothing: no comment, no
+Check, no run row, and no dedupe against the rule's PR reviews.
 
 ```sh
-bb slopcop commit-review start <rule> --head <sha> --base <sha> --branch <branch> --json
+bb slopcop commit-review start <rule> --head <sha> --base <sha> --branch <branch> \
+  --change-key <key> [--patch-id <id>] --json
 bb slopcop commit-review show <id> --wait 120 --json   # repeat until status is not running
 bb slopcop commit-review cancel <id>
 bb slopcop commit-review list [--limit N]
 ```
 
-`start` refuses (exit 1, reason on stderr) before any thread starts unless both
-SHAs are full 40-character lowercase SHAs, the rule is enabled with an agent
-configuration, the branch exists in the rule's repository with its tip at
-`--head`, GitHub's comparison shows `--base` is an ancestor of `--head` with
-at least one changed path, and the range changes fewer than 300 paths (GitHub
-lists no more). The branch is how the review worktree fetches the head: BB's
-worktree provider fetches only `origin/<branch>`, not a bare SHA or another
-ref namespace. Only a push with write access can create it, so a commit that
-exists only in a fork cannot be reviewed.
+`start` refuses (exit 1, reason on stderr) before any thread starts unless:
 
-The reviewer gets the rule's prompt verbatim inside a wrapper that pins the
-worktree to `--head`, requires `git diff --name-only --no-renames base head`
-to print exactly the paths GitHub listed, and replaces posting with a result
-contract: a first-line `SlopCop commit verdict: pass|findings`, a
-`## Must-fix findings` section (`None.` for a pass), optional `## Notes`, a
-`## Reviewed files` list, and a final
-`<!-- slopcop-commit:run=<id> head=<sha> base=<sha> verdict=<word> -->`
-marker. Notes never make a verdict `findings`.
+- both SHAs are full 40-character lowercase SHAs;
+- the rule is enabled and has an agent configuration;
+- the branch exists in the rule's repository with its tip at `--head`;
+- GitHub's comparison shows that `--base` is an ancestor of `--head` and that the range changes at least one path;
+- the range changes fewer than 300 paths, the most GitHub lists.
+
+The branch is how the review worktree fetches the head: BB's worktree provider
+fetches only `origin/<branch>`, not a bare SHA or another ref namespace. Only a
+push with write access can create the branch, so a commit that exists only in a
+fork cannot be reviewed.
+
+### One full review per change
+
+`--change-key` names the change across its candidates. A landing command passes
+the branch it was given, because a squashed candidate's patch id changes with
+every fix. `--patch-id` is only recorded and returned. `start` compares the
+candidate with the latest `pass` or `findings` verdict for the same rule and
+key. It does this on the review machine, in the project checkout the worktree
+comes from: it replays the earlier candidate's change onto the new base
+(`git merge-tree --merge-base <old base> <new base> <old head>`). The new
+candidate's difference from that tree is the fix; changes from the base itself
+are excluded.
+
+| Comparison | `mode` | What happens |
+|---|---|---|
+| No earlier verdict for the key | `full` | Full review of `base..head` |
+| The fix is empty: the same change on a later base | `carried` | No thread. The earlier verdict and its open must-fix findings are recorded on this head and base. |
+| The fix changes 200 lines or fewer (added plus deleted, no binary files) | `follow-up` | The reviewer marks every earlier open must-fix finding `resolved` or `open` and checks only the fix, at the rule's follow-up bar. |
+| A larger or binary fix, a replay conflict, an earlier base that is not an ancestor of the new base, or no checkout on the review machine | `full` | Full review, with the reason in `scopeNote` |
+
+A follow-up's marker names its prior review and the replay tree, and the
+reviewer must reproduce that tree, so the verdict cannot be applied to other
+code. Changes that interact between the earlier change and new base commits
+are not reviewed again; SlopCop's incremental PR reviews have the same limit.
+
+### Result
+
+The reviewer gets the rule's prompt verbatim inside a wrapper. The wrapper
+pins the worktree to `--head`, requires `git diff --name-only --no-renames` to
+print exactly the paths SlopCop computed (the range, or the fix), and replaces
+posting with a result contract:
+
+- a first-line `SlopCop commit verdict: pass|findings`;
+- for a follow-up, `## Earlier findings`;
+- `## Must-fix findings` (`None.` when there are none);
+- optional `## Notes`;
+- `## Reviewed files`;
+- a final `<!-- slopcop-commit:run=… head=… base=… [prior=… tree=…] verdict=… -->` marker.
 
 `show --json` reports `status`: `running`, `pass`, `findings` or
-`incomplete`. `verdict` is `pass` or `findings` only when the final message
-names this run, head and base, its verdict line, marker and must-fix section
-agree, and its reviewed-file list is exactly the range's changed paths.
-Anything else is `incomplete` with the reason in `detail`: a failed input
+`incomplete`. `verdict` is `pass` or `findings` only when all of these hold:
+
+- the final message's marker matches this run;
+- the verdict line, the marker and the open must-fix findings agree;
+- every earlier finding is settled exactly once;
+- the reviewed-files list is exactly the expected paths.
+
+Anything else is `incomplete`, with the reason in `detail`: a failed input
 check, a missing or malformed result, a path not listed, a failed, archived or
 deleted thread, a thread that never started, or a cancel. The first terminal
-status wins, so a cancel is never overwritten by a late pass. A caller lands
-only on `status == "pass"` with matching `headSha` and `baseSha`. `provider`
-is the review thread's provider; `model` is the rule's model, or BB's recorded
-fallback model (`modelSource: "fallback"`), and is null when the thread ran on
-another provider. A plugin reload does not lose a running review: on load,
-SlopCop records the verdict of a thread that finished meanwhile.
+status wins, so a late pass never overwrites a cancel.
+
+`findings` lists `{id, severity, state, path, title, text, raisedIn}`.
+SlopCop assigns IDs: `<review id>.F<n>` for must-fix findings and
+`<review id>.N<n>` for notes. An earlier finding keeps its ID through every
+follow-up and carry until a follow-up resolves it. `openMustFix` lists the
+open must-fix IDs, so a caller's override can name exactly what it waives.
+Notes never make a verdict `findings`.
+
+A caller lands only on `status == "pass"` with matching `headSha` and
+`baseSha`, or on its own override of every ID in `openMustFix`. `provider` is
+the review thread's provider. `model` is the rule's model, or the fallback
+model BB recorded (`modelSource: "fallback"`), and is null when the thread ran
+on another provider. A plugin reload does not lose a running review: on load,
+SlopCop records the verdict of a thread that finished in the meantime.
 
 ## Deterministic check gates
 

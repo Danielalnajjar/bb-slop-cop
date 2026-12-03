@@ -164,12 +164,19 @@ export const MIGRATIONS: string[] = [
      rule_id TEXT NOT NULL,
      rule_name TEXT NOT NULL,
      repo TEXT NOT NULL,
+     change_key TEXT NOT NULL,
+     patch_id TEXT,
      head_sha TEXT NOT NULL,
      base_sha TEXT NOT NULL,
      branch TEXT NOT NULL,
+     mode TEXT NOT NULL,
+     prior_review_id TEXT,
+     interdiff_tree TEXT,
+     scope_note TEXT,
      files TEXT NOT NULL,
      status TEXT NOT NULL,
      verdict TEXT,
+     findings TEXT NOT NULL,
      body TEXT,
      detail TEXT,
      thread_id TEXT,
@@ -180,6 +187,7 @@ export const MIGRATIONS: string[] = [
      finished_at INTEGER
    )`,
   `CREATE INDEX IF NOT EXISTS idx_commit_reviews_thread ON commit_reviews(thread_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_commit_reviews_change ON commit_reviews(rule_id, change_key, started_at DESC)`,
 ];
 
 type Row = Record<string, unknown>;

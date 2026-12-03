@@ -10,7 +10,7 @@ import type { Rule } from "./types";
 
 const HEAD = "a".repeat(40);
 const BASE = "b".repeat(40);
-const REVIEW = { id: "commit_1", headSha: HEAD, baseSha: BASE, files: ["src/a.ts", "src/b.ts"] };
+const REVIEW = { id: "commit_1", headSha: HEAD, baseSha: BASE, priorReviewId: null, interdiffTree: null, files: ["src/a.ts", "src/b.ts"] };
 
 function message(options: {
   verdict?: string;
@@ -40,14 +40,26 @@ function message(options: {
 }
 
 describe("parseCommitVerdict", () => {
-  it("reads a pass, keeping notes in the body", () => {
+  it("reads a pass, keeping notes as findings that never block", () => {
     const body = message({ notes: ["- `src/a.ts:3` — **Name it.** A note, not a must-fix."] });
-    expect(parseCommitVerdict(body, REVIEW)).toEqual({ status: "pass", body });
+    expect(parseCommitVerdict(body, REVIEW)).toEqual({ status: "pass", body, findings: [{
+      id: "commit_1.N1", severity: "note", state: "open", path: "src/a.ts:3", title: "Name it",
+      text: "`src/a.ts:3` — **Name it.** A note, not a must-fix.", raisedIn: "commit_1",
+    }] });
   });
 
-  it("reads findings when a must-fix is listed", () => {
-    const body = message({ verdict: "findings", mustFix: ["- `src/a.ts:9` — **Charge once.** It double-charges."] });
-    expect(parseCommitVerdict(body, REVIEW)).toEqual({ status: "findings", body });
+  it("gives each must-fix finding a stable ID", () => {
+    const body = message({ verdict: "findings", mustFix: [
+      "- `src/a.ts:9` — **Charge once.** It double-charges.",
+      "  The retry path repeats the charge.",
+      "- `src/b.ts` — **Check the owner.** Anyone can delete.",
+    ] });
+    expect(parseCommitVerdict(body, REVIEW)).toEqual({ status: "findings", body, findings: [
+      { id: "commit_1.F1", severity: "must-fix", state: "open", path: "src/a.ts:9", title: "Charge once",
+        text: "`src/a.ts:9` — **Charge once.** It double-charges.\nThe retry path repeats the charge.", raisedIn: "commit_1" },
+      { id: "commit_1.F2", severity: "must-fix", state: "open", path: "src/b.ts", title: "Check the owner",
+        text: "`src/b.ts` — **Check the owner.** Anyone can delete.", raisedIn: "commit_1" },
+    ] });
   });
 
   it("accepts backticked paths in the reviewed-files list", () => {
@@ -56,8 +68,10 @@ describe("parseCommitVerdict", () => {
   });
 
   it.each([
-    ["a pass that lists a must-fix", message({ mustFix: ["- `src/a.ts:1` — **Bad.** Fix it."] }), "only 'None.'"],
-    ["a findings verdict with no must-fix", message({ verdict: "findings" }), "lists no must-fix"],
+    ["a pass that lists a must-fix", message({ mustFix: ["- `src/a.ts:1` — **Bad.** Fix it."] }), "pass verdict with 1 open"],
+    ["a findings verdict with no must-fix", message({ verdict: "findings" }), "no open must-fix"],
+    ["prose in the must-fix section", message({ mustFix: ["Nothing serious."] }), "bullets or only 'None.'"],
+    ["a follow-up marker on a full review", message({ marker: commitMarker({ ...REVIEW, priorReviewId: "commit_0", interdiffTree: "d".repeat(40) }, "pass") }), "names prior commit_0"],
     ["a verdict line that disagrees with the marker", message({ markerVerdict: "findings" }), "the verdict line says 'pass'"],
     ["text before the verdict line", message({ preface: "Here is my review." }), "not the first line"],
     ["another run's marker", message({ marker: commitMarker({ ...REVIEW, id: "commit_2" }, "pass") }), "names run commit_2"],
@@ -84,7 +98,7 @@ describe("parseCommitVerdict", () => {
   });
 
   it("ignores section headings inside code fences", () => {
-    const body = message({ notes: ["```", "## Reviewed files", "- src/z.ts", "```"] });
+    const body = message({ notes: ["- `src/a.ts:1` — **Example.** Like this:", "  ```", "## Reviewed files", "  - src/z.ts", "  ```"] });
     expect(parseCommitVerdict(body, REVIEW).status).toBe("pass");
   });
 
@@ -101,6 +115,58 @@ describe("parseCommitVerdict", () => {
     });
     expect(parseCommitVerdict(null, REVIEW)).toMatchObject({ status: "incomplete", body: null });
     expect(parseCommitVerdict("  ", REVIEW)).toMatchObject({ status: "incomplete", body: null });
+  });
+});
+
+describe("parseCommitVerdict for a follow-up", () => {
+  const TREE = "d".repeat(40);
+  const FOLLOW = { ...REVIEW, id: "commit_2", priorReviewId: "commit_1", interdiffTree: TREE, files: ["src/a.ts"] };
+  const EARLIER = [
+    { id: "commit_1.F1", severity: "must-fix" as const, state: "open" as const, path: "src/a.ts:9", title: "Charge once", text: "x", raisedIn: "commit_1" },
+    { id: "commit_0.F2", severity: "must-fix" as const, state: "open" as const, path: "src/b.ts", title: "Owner", text: "y", raisedIn: "commit_0" },
+  ];
+  function followUp(verdict: string, earlier: string[], mustFix: string[] = ["None."]) {
+    return [
+      `SlopCop commit verdict: ${verdict}`, "", "## Earlier findings", "", ...earlier, "",
+      "## Must-fix findings", "", ...mustFix, "", "## Reviewed files", "", "- src/a.ts", "",
+      commitMarker(FOLLOW, verdict),
+    ].join("\n");
+  }
+
+  it("passes when every earlier finding is resolved, keeping their IDs", () => {
+    const body = followUp("pass", ["- commit_1.F1 — resolved — charges once now", "- `commit_0.F2` — resolved: checks the owner"]);
+    expect(parseCommitVerdict(body, FOLLOW, EARLIER)).toEqual({ status: "pass", body, findings: [
+      { ...EARLIER[0], state: "resolved" }, { ...EARLIER[1], state: "resolved" },
+    ] });
+  });
+
+  it("keeps an open earlier finding under its original ID and numbers new ones under this run", () => {
+    const body = followUp("findings", ["- commit_1.F1 — open — still charges twice", "- commit_0.F2 — resolved — fixed"],
+      ["- `src/a.ts:20` — **Null check.** The fix dereferences null."]);
+    const outcome = parseCommitVerdict(body, FOLLOW, EARLIER);
+    expect(outcome.status).toBe("findings");
+    expect((outcome as { findings: { id: string; state: string }[] }).findings.map(({ id, state }) => [id, state])).toEqual([
+      ["commit_1.F1", "open"], ["commit_0.F2", "resolved"], ["commit_2.F1", "open"],
+    ]);
+  });
+
+  it.each([
+    ["an earlier finding left out", followUp("pass", ["- commit_1.F1 — resolved — ok"]), "not settled: commit_0.F2"],
+    ["an earlier finding listed twice", followUp("pass", ["- commit_1.F1 — resolved", "- commit_1.F1 — resolved", "- commit_0.F2 — resolved"]), "listed twice"],
+    ["an unknown finding ID", followUp("pass", ["- commit_9.F1 — resolved", "- commit_1.F1 — resolved", "- commit_0.F2 — resolved"]), "unknown finding commit_9.F1"],
+    ["an earlier finding without a state", followUp("pass", ["- commit_1.F1 — fixed", "- commit_0.F2 — resolved"]), "not marked resolved or open"],
+    ["a pass with an earlier finding still open", followUp("pass", ["- commit_1.F1 — open — no", "- commit_0.F2 — resolved"]), "pass verdict with 1 open"],
+    ["a missing earlier-findings section", followUp("pass", []).replace("## Earlier findings\n", ""), "earlier-findings section is missing"],
+    ["another replay tree", followUp("pass", ["- commit_1.F1 — resolved", "- commit_0.F2 — resolved"]).replace(`tree=${TREE}`, `tree=${"e".repeat(40)}`), "names tree"],
+    ["another prior review", followUp("pass", ["- commit_1.F1 — resolved", "- commit_0.F2 — resolved"]).replace("prior=commit_1", "prior=commit_8"), "names prior commit_8"],
+  ])("refuses %s", (_name, body, detail) => {
+    const outcome = parseCommitVerdict(body, FOLLOW, EARLIER);
+    expect(outcome.status).toBe("incomplete");
+    expect((outcome as { detail: string }).detail).toContain(detail);
+  });
+
+  it("accepts None. when there were no earlier must-fix findings", () => {
+    expect(parseCommitVerdict(followUp("pass", ["None."]), FOLLOW, []).status).toBe("pass");
   });
 });
 
@@ -157,8 +223,8 @@ describe("readCommitTarget", () => {
 
 describe("buildCommitPrompt", () => {
   it("keeps the rule prompt verbatim and binds the result to run, head and base", () => {
-    const review = { ...REVIEW, repo: "acme/widgets", branch: "land-review/x-1" } as CommitReview;
-    const prompt = buildCommitPrompt({ name: "pr-review", prompt: "  Flag money bugs.\n" } as Rule, review);
+    const review = { ...REVIEW, repo: "acme/widgets", branch: "land-review/x-1", mode: "full" } as CommitReview;
+    const prompt = buildCommitPrompt({ name: "pr-review", prompt: "  Flag money bugs.\n" } as Rule, review, null);
     expect(prompt).toContain("\nFlag money bugs.\n");
     expect(prompt).toContain(commitMarker(review, "pass"));
     expect(prompt).toContain(`git -c core.quotePath=false diff --name-only --no-renames ${BASE} ${HEAD}\` must print exactly 2 paths`);

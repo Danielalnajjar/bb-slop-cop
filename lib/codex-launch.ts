@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { reviewDeltaContract } from "./review-delta";
+import { commitInterdiffContract, reviewDeltaContract } from "./review-delta";
 
 export const LEAN_CODEX_CONFIG_OVERRIDES = [
   "skills.include_instructions=false",
@@ -39,6 +39,7 @@ export const codexLaunchContract = defineRpcContract({
 
 export const slopcopHostContract = {
   ...reviewDeltaContract,
+  ...commitInterdiffContract,
   ...codexLaunchContract,
 };
 

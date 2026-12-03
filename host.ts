@@ -1,7 +1,8 @@
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { execFile } from "node:child_process";
 import { readCodexMcpServerNames, resolveCodexAppServerLaunch, slopcopHostContract } from "./lib/codex-launch";
-import { MAX_ATTACHED_PATCH_BYTES, REVIEW_GIT_OPTIONS, reviewSha } from "./lib/review-delta";
+import { computeCommitInterdiff } from "./lib/commit-interdiff";
+import { githubRepoOf, MAX_ATTACHED_PATCH_BYTES, REVIEW_GIT_OPTIONS, reviewSha } from "./lib/review-delta";
 
 class GitFailure extends Error {
   constructor(command: string, readonly oversize: boolean) {
@@ -30,7 +31,7 @@ export default experimental_defineHostEntry({
         !(await run(["merge-base", "--is-ancestor", ancestor, descendant], true)).conflicted;
       try {
         const remote = await read(["remote", "get-url", "origin"]);
-        const remoteRepo = /^(?:git@github\.com:|(?:ssh:\/\/git@github\.com|https:\/\/github(?:\.com|\.int\.exe\.xyz))\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(remote)?.[1];
+        const remoteRepo = githubRepoOf(remote);
         if (remoteRepo?.toLowerCase() !== repo.toLowerCase()) {
           return { kind: "miss", reason: "git_error", detail: "project source origin does not match review repository" };
         }
@@ -159,6 +160,9 @@ export default experimental_defineHostEntry({
         signal.throwIfAborted();
         return { kind: "miss", reason: "git_error", detail: error instanceof Error ? error.message : String(error) };
       }
+    },
+    async commitInterdiff(input, context) {
+      return computeCommitInterdiff(input, AbortSignal.any([context.signal, context.lifecycle.signal]));
     },
     async codexLaunchConfig(_input, context) {
       const signal = AbortSignal.any([context.signal, context.lifecycle.signal]);

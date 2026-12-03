@@ -3,31 +3,68 @@
 // code. Nothing here writes to GitHub. The verdict is read only from the
 // reviewer's final message and fails closed: any doubt about whether the review
 // ran over this exact range becomes `incomplete`, never `pass`.
+//
+// A caller names the change it is landing with a key that stays the same
+// across that change's candidates (a landing command passes its branch). The first review of a change is
+// full. A later candidate for the same change is compared with the last
+// verdict: its change replayed onto the new base gives a tree, and the
+// candidate's difference from that tree is the fix. No difference carries the
+// verdict; a small fix gets a follow-up that settles the earlier must-fix
+// findings and checks only the fix; anything else is reviewed in full again.
 import type { Database } from "./db";
+import { REVIEW_GIT_OPTIONS } from "./review-delta";
 import { incompleteReviewReason } from "./verify";
 import type { GhClient } from "./gh";
 import type { Rule } from "./types";
 
 export const COMMIT_REVIEW_MAX_FILES = 300;
 export const COMMIT_REVIEW_MAX_WAIT_SECONDS = 120;
+/** Largest fix, in added plus deleted lines, that a follow-up review may cover. */
+export const FOLLOW_UP_MAX_LINES = 200;
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 
 export type CommitReviewStatus = "running" | "pass" | "findings" | "incomplete";
 export type CommitVerdict = "pass" | "findings";
+export type CommitReviewMode = "full" | "follow-up" | "carried";
+
+export interface CommitFinding {
+  /** `<review id>.F<n>` for must-fix, `<review id>.N<n>` for notes; kept while it stays open. */
+  id: string;
+  severity: "must-fix" | "note";
+  state: "open" | "resolved";
+  /** The backticked `path` or `path:line` the reviewer gave, if any. */
+  path: string | null;
+  title: string | null;
+  text: string;
+  /** The review that first raised it. */
+  raisedIn: string;
+}
 
 export interface CommitReview {
   id: string;
   ruleId: string;
   ruleName: string;
   repo: string;
+  /** The caller's key for the change across its candidates, such as its branch. */
+  changeKey: string;
+  /** The caller's patch id for this candidate; recorded, never used for lookup. */
+  patchId: string | null;
   headSha: string;
   baseSha: string;
   branch: string;
-  /** Every path the range changes, from GitHub's compare API (both sides of a rename). */
+  mode: CommitReviewMode;
+  /** The verdict this one follows or carries; null for a full review. */
+  priorReviewId: string | null;
+  /** The prior change replayed onto this base; a follow-up reviews it..head. */
+  interdiffTree: string | null;
+  /** Why a change with a prior verdict was reviewed in full. */
+  scopeNote: string | null;
+  /** The paths the reviewer must cover: the whole range, or a follow-up's fix. */
   files: string[];
   status: CommitReviewStatus;
   verdict: CommitVerdict | null;
+  findings: CommitFinding[];
   body: string | null;
   detail: string | null;
   threadId: string | null;
@@ -47,12 +84,19 @@ function rowToReview(row: Row): CommitReview {
     ruleId: String(row.rule_id),
     ruleName: String(row.rule_name),
     repo: String(row.repo),
+    changeKey: String(row.change_key),
+    patchId: text("patch_id"),
     headSha: String(row.head_sha),
     baseSha: String(row.base_sha),
     branch: String(row.branch),
+    mode: String(row.mode) as CommitReviewMode,
+    priorReviewId: text("prior_review_id"),
+    interdiffTree: text("interdiff_tree"),
+    scopeNote: text("scope_note"),
     files: JSON.parse(String(row.files)) as string[],
     status: String(row.status) as CommitReviewStatus,
     verdict: text("verdict") as CommitVerdict | null,
+    findings: JSON.parse(String(row.findings)) as CommitFinding[],
     body: text("body"),
     detail: text("detail"),
     threadId: text("thread_id"),
@@ -65,8 +109,14 @@ function rowToReview(row: Row): CommitReview {
 }
 
 export type CommitReviewOutcome =
-  | { status: "pass" | "findings"; body: string }
+  | { status: "pass" | "findings"; body: string; findings: CommitFinding[] }
   | { status: "incomplete"; detail: string; body: string | null };
+
+export interface CommitReviewer {
+  provider: string | null;
+  model: string | null;
+  modelSource: CommitReview["modelSource"];
+}
 
 export function createCommitReviewStore(db: Database) {
   const get = (id: string): CommitReview | null => {
@@ -77,14 +127,16 @@ export function createCommitReviewStore(db: Database) {
     get,
     insert(review: CommitReview): void {
       db.prepare(
-        `INSERT INTO commit_reviews (id, rule_id, rule_name, repo, head_sha, base_sha, branch, files,
-           status, verdict, body, detail, thread_id, provider, model, model_source, started_at, finished_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO commit_reviews (id, rule_id, rule_name, repo, change_key, patch_id, head_sha, base_sha, branch,
+           mode, prior_review_id, interdiff_tree, scope_note, files, status, verdict, findings, body, detail,
+           thread_id, provider, model, model_source, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
-        review.id, review.ruleId, review.ruleName, review.repo, review.headSha, review.baseSha,
-        review.branch, JSON.stringify(review.files), review.status, review.verdict, review.body,
-        review.detail, review.threadId, review.provider, review.model, review.modelSource,
-        review.startedAt, review.finishedAt,
+        review.id, review.ruleId, review.ruleName, review.repo, review.changeKey, review.patchId, review.headSha,
+        review.baseSha, review.branch, review.mode, review.priorReviewId, review.interdiffTree,
+        review.scopeNote, JSON.stringify(review.files), review.status, review.verdict,
+        JSON.stringify(review.findings), review.body, review.detail, review.threadId, review.provider,
+        review.model, review.modelSource, review.startedAt, review.finishedAt,
       );
     },
     setThread(id: string, threadId: string): void {
@@ -94,11 +146,19 @@ export function createCommitReviewStore(db: Database) {
       const row = db.prepare(`SELECT * FROM commit_reviews WHERE thread_id = ?`).get(threadId) as Row | undefined;
       return row === undefined ? null : rowToReview(row);
     },
+    /** The verdict a new candidate for this change is compared with. */
+    latestVerdict(ruleId: string, changeKey: string): CommitReview | null {
+      const row = db.prepare(
+        `SELECT * FROM commit_reviews WHERE rule_id = ? AND change_key = ? AND status IN ('pass', 'findings')
+         ORDER BY started_at DESC, rowid DESC LIMIT 1`,
+      ).get(ruleId, changeKey) as Row | undefined;
+      return row === undefined ? null : rowToReview(row);
+    },
     listRunning(): CommitReview[] {
       return (db.prepare(`SELECT * FROM commit_reviews WHERE status = 'running'`).all() as Row[]).map(rowToReview);
     },
     list(limit: number): CommitReview[] {
-      return (db.prepare(`SELECT * FROM commit_reviews ORDER BY started_at DESC LIMIT ?`).all(limit) as Row[])
+      return (db.prepare(`SELECT * FROM commit_reviews ORDER BY started_at DESC, rowid DESC LIMIT ?`).all(limit) as Row[])
         .map(rowToReview);
     },
     /**
@@ -106,20 +166,18 @@ export function createCommitReviewStore(db: Database) {
      * thread event, or a cancel racing the reviewer's last message, cannot
      * overwrite the first outcome. Returns whether this call recorded it.
      */
-    finish(
-      id: string,
-      outcome: CommitReviewOutcome,
-      reviewer: { provider: string | null; model: string | null; modelSource: CommitReview["modelSource"] },
-    ): boolean {
+    finish(id: string, outcome: CommitReviewOutcome, reviewer: CommitReviewer): boolean {
+      const incomplete = outcome.status === "incomplete";
       const result = db.prepare(
-        `UPDATE commit_reviews SET status = ?, verdict = ?, body = ?, detail = ?,
+        `UPDATE commit_reviews SET status = ?, verdict = ?, findings = ?, body = ?, detail = ?,
            provider = ?, model = ?, model_source = ?, finished_at = ?
          WHERE id = ? AND status = 'running'`,
       ).run(
         outcome.status,
-        outcome.status === "incomplete" ? null : outcome.status,
+        incomplete ? null : outcome.status,
+        JSON.stringify(incomplete ? [] : outcome.findings),
         outcome.body,
-        outcome.status === "incomplete" ? outcome.detail : null,
+        incomplete ? outcome.detail : null,
         reviewer.provider,
         reviewer.model,
         reviewer.modelSource,
@@ -131,6 +189,10 @@ export function createCommitReviewStore(db: Database) {
   };
 }
 export type CommitReviewStore = ReturnType<typeof createCommitReviewStore>;
+
+export function openMustFix(review: Pick<CommitReview, "findings">): CommitFinding[] {
+  return review.findings.filter(finding => finding.severity === "must-fix" && finding.state === "open");
+}
 
 export function assertSha(value: string | undefined, flag: string): string {
   if (value === undefined || !SHA_RE.test(value)) {
@@ -209,28 +271,111 @@ export async function readCommitTarget(
   return [...paths].sort();
 }
 
-export function commitMarker(review: Pick<CommitReview, "id" | "headSha" | "baseSha">, verdict: string): string {
-  return `<!-- slopcop-commit:run=${review.id} head=${review.headSha} base=${review.baseSha} verdict=${verdict} -->`;
+type MarkerTarget = Pick<CommitReview, "id" | "headSha" | "baseSha" | "priorReviewId" | "interdiffTree">;
+
+export function commitMarker(review: MarkerTarget, verdict: string): string {
+  const follow = !review.priorReviewId || !review.interdiffTree
+    ? ""
+    : ` prior=${review.priorReviewId} tree=${review.interdiffTree}`;
+  return `<!-- slopcop-commit:run=${review.id} head=${review.headSha} base=${review.baseSha}${follow} verdict=${verdict} -->`;
 }
 
 export const VERDICT_LINE_PREFIX = "SlopCop commit verdict:";
 export const MUST_FIX_HEADING = "## Must-fix findings";
+export const EARLIER_FINDINGS_HEADING = "## Earlier findings";
 export const NOTES_HEADING = "## Notes";
 export const REVIEWED_FILES_HEADING = "## Reviewed files";
 
-export function buildCommitPrompt(rule: Rule, review: CommitReview): string {
+const REVIEW_GIT = ["git", ...REVIEW_GIT_OPTIONS].join(" ");
+
+function formatPriorFinding(finding: CommitFinding): string {
+  return `- ${finding.id} — ${finding.text.replace(/\n/g, "\n  ")}`;
+}
+
+/**
+ * The wrapper around the rule's prompt. `prior` is the verdict a follow-up
+ * settles; a full review has none.
+ */
+export function buildCommitPrompt(rule: Rule, review: CommitReview, prior: CommitReview | null): string {
   const { repo, headSha: head, baseSha: base, branch } = review;
-  const nameOnly = `git -c core.quotePath=false diff --name-only --no-renames ${base} ${head}`;
+  const followUp = review.mode === "follow-up" && prior !== null && review.interdiffTree !== null;
+  const from = followUp ? review.interdiffTree! : base;
+  const nameOnly = `git -c core.quotePath=false diff --name-only --no-renames ${from} ${head}`;
+  const earlier = followUp ? openMustFix(prior) : [];
+  const exampleVerdict = followUp && earlier.length > 0 ? "findings" : "pass";
+
+  const range = followUp
+    ? `## THE FOLLOW-UP
+
+This candidate replaces an earlier one for the same change. The earlier review
+(${prior.id}) covered base ${prior.baseSha} to head ${prior.headSha}. Its change,
+replayed onto the new base, is tree ${review.interdiffTree}. Review only the
+difference from that tree to the new head (the fix), at the rule's follow-up bar:
+
+- Previous verified head: ${prior.headSha}
+- Review scope: incremental
+- Changed paths in the fix: ${review.files.length}
+
+Do not re-audit the earlier change.`
+    : `## THE COMMIT RANGE
+
+- Changed paths: ${review.files.length}
+
+This is a first review: the previous verified head is none and the review scope
+is full.`;
+
+  const inputCheck = followUp
+    ? `- \`${REVIEW_GIT} merge-tree --write-tree --no-messages --merge-base ${prior.baseSha} ${base} ${prior.headSha}\`
+  must exit 0 and print \`${review.interdiffTree}\` as its first line. It writes
+  objects only and does not change HEAD or tracked files. If a commit is absent,
+  use \`git fetch --no-tags git@github.com:${repo}.git <sha>\` first.
+- \`${nameOnly}\` must print exactly ${review.files.length} paths.
+
+Review the fix: \`git diff ${from} ${head}\`. Read full files at ${head} where you need context,
+and to settle the earlier findings below.`
+    : `- \`git merge-base --is-ancestor ${base} ${head}\` must succeed.
+- \`${nameOnly}\` must print exactly ${review.files.length} paths.
+
+Review the complete range: inspect \`git diff ${base} ${head}\` (in parts if needed:
+\`--stat\` first, then per path) and full files at ${head}.`;
+
+  const earlierSection = followUp
+    ? `
+
+## EARLIER MUST-FIX FINDINGS
+
+${earlier.length === 0 ? "None." : earlier.map(formatPriorFinding).join("\n")}`
+    : "";
+
+  const earlierRule = followUp
+    ? `- Under \`${EARLIER_FINDINGS_HEADING}\`, list every earlier must-fix finding above,
+  once each, as \`- <id> — resolved — <what fixed it>\` or \`- <id> — open — <why>\`.
+  A finding is resolved only if the code at ${head} no longer has the problem.
+  With no earlier findings, write only \`None.\`
+- Under \`${MUST_FIX_HEADING}\`, list only new must-fix problems the fix introduces.
+`
+    : `- Under \`${MUST_FIX_HEADING}\`, list each must-fix finding.
+`;
+
+  const exampleEarlier = followUp
+    ? `
+    ${EARLIER_FINDINGS_HEADING}
+
+    ${earlier.length === 0 ? "None." : `- ${earlier[0]!.id} — open — The retry still charges twice.`}
+`
+    : "";
+
   return `You are SlopCop, running the review rule \`${rule.name}\` against one commit
 range in \`${repo}\`. There is no pull request.
 
-## THE COMMIT RANGE
+## THE CANDIDATE
 
 - Repo: ${repo}
 - Base SHA: ${base}
 - Head SHA: ${head}
 - Branch: ${branch} (pins the head for this review; it may be deleted afterward)
-- Changed paths: ${review.files.length}
+
+${range}
 
 ## REVIEW INPUT CHECK
 
@@ -241,24 +386,20 @@ BB was asked to create a fresh worktree at ${head}. Before reviewing, verify:
 - \`git cat-file -e "${base}^{commit}"\` must succeed. If the base is absent,
   use \`git fetch --no-tags git@github.com:${repo}.git ${base}\` without changing
   HEAD or tracked files.
-- \`git merge-base --is-ancestor ${base} ${head}\` must succeed.
-- \`${nameOnly}\` must print exactly ${review.files.length} paths.
+${inputCheck}
 
 Do not repair a mismatched or dirty worktree to make these checks pass. If any
 check fails, stop without reviewing. End with
 \`Review incomplete: <input check failure>\` as plain text and nothing else.
-
-Review the complete range: inspect \`git diff ${base} ${head}\` (in parts if needed:
-\`--stat\` first, then per path) and full files at ${head}. Use this worktree or
-\`git show ${head}:PATH\` for source reads, and do not switch to another checkout.
+Use this worktree or \`git show ${head}:PATH\` for source reads, and do not switch
+to another checkout.${earlierSection}
 
 ## YOUR REVIEW INSTRUCTIONS
 
 The rule below was written for pull requests. Here "the PR", "the PR head" and
-"the PR diff" mean the commit range above. This is a first review: the previous
-verified head is none and the review scope is full. The rule's posting
-instructions and shadow or live mode do not apply; the result section below
-replaces them.
+"the PR diff" mean the candidate above${followUp ? ", and the changes since the previous verified head mean the fix" : ""}.
+The rule's posting instructions and shadow or live mode do not apply; the result
+section below replaces them.
 
 ${rule.prompt.trim()}
 
@@ -270,12 +411,12 @@ are fine. Your final message is the whole result.
 
 ## RESULT
 
-After the input checks pass and you have reviewed the whole range, end your turn
+After the input checks pass and you have reviewed ${followUp ? "the whole fix" : "the whole range"}, end your turn
 with a final message in exactly this structure, with nothing before the verdict
 line:
 
-    ${VERDICT_LINE_PREFIX} pass
-
+    ${VERDICT_LINE_PREFIX} ${exampleVerdict}
+${exampleEarlier}
     ${MUST_FIX_HEADING}
 
     None.
@@ -289,16 +430,17 @@ line:
     - path/one
     - path/two
 
-    ${commitMarker(review, "pass")}
+    ${commitMarker(review, exampleVerdict)}
 
 Rules for that message:
 
-- The verdict is \`findings\` when at least one finding meets the rule's must-fix
-  bar, and \`pass\` otherwise. Use the same word on the verdict line and in the
-  final marker; the marker's run, head and base stay exactly as shown.
-- Under \`${MUST_FIX_HEADING}\`, list each must-fix finding as one bullet:
-  a repo-relative \`path:line\` (or just the path), a bold title, and what is
-  wrong and what to do. With no must-fix finding, write only \`None.\`
+- The verdict is \`findings\` when ${followUp ? "any earlier finding is still open or the fix adds" : "there is"} at least one
+  finding that meets the rule's must-fix bar, and \`pass\` otherwise. Use the same
+  word on the verdict line and in the final marker; every other marker field
+  stays exactly as shown.
+${earlierRule}- Give each must-fix finding one bullet: a repo-relative \`path:line\` (or just
+  the path), a bold title, and what is wrong and what to do. With none, write
+  only \`None.\`
 - \`${NOTES_HEADING}\` is optional. It holds findings below the must-fix bar,
   including any follow-up notes the rule asks for; they never make the verdict
   \`findings\`.
@@ -328,6 +470,8 @@ function sections(lines: string[]): Section[] {
 }
 
 const BULLET_RE = /^\s*(?:[-*+]|\d+[.)])\s+(.*)$/;
+const FINDING_RE = /^`([^`]+)`\s*(?:[—–-]+\s*)?(?:\*\*(.+?)\*\*)?/;
+const EARLIER_RE = /^`?([\w.-]+)`?\s*[—–:-]+\s*(resolved|open)\b\s*(?:[—–:-]+\s*)?(.*)$/i;
 
 function onlySection(all: Section[], heading: string): Section | "missing" | "repeated" {
   const matches = all.filter(section => section.heading === heading.toLowerCase());
@@ -341,14 +485,44 @@ function listPreview(paths: string[]): string {
   return paths.length > 5 ? `${shown} (+${paths.length - 5} more)` : shown;
 }
 
+/** Bullets of a findings section, `none` when it is exactly `None.`; other prose is invalid. */
+function readBullets(section: Section): string[] | "none" | "invalid" {
+  const text = section.lines.map(line => line.trim()).filter(line => line !== "");
+  if (text.length === 1 && /^none\.?$/i.test(text[0]!)) return "none";
+  const bullets: string[] = [];
+  for (const line of section.lines) {
+    const bullet = BULLET_RE.exec(line);
+    if (bullet !== null && !/^\s{2,}/.test(line)) bullets.push(bullet[1]!.trim());
+    else if (line.trim() !== "" && bullets.length > 0) bullets[bullets.length - 1] += `\n${line.trim()}`;
+    else if (line.trim() !== "") return "invalid";
+  }
+  return bullets.length === 0 ? "invalid" : bullets;
+}
+
+function toFinding(text: string, id: string, severity: CommitFinding["severity"], raisedIn: string): CommitFinding {
+  const parsed = FINDING_RE.exec(text);
+  return {
+    id,
+    severity,
+    state: "open",
+    path: parsed?.[1] ?? null,
+    title: parsed?.[2]?.replace(/\.$/, "") ?? null,
+    text,
+    raisedIn,
+  };
+}
+
 /**
  * Reads the reviewer's final message. Only a message that names this run, its
- * head and base, carries one consistent verdict, and lists exactly the range's
- * changed paths yields `pass` or `findings`; everything else is `incomplete`.
+ * head and base (and, for a follow-up, its prior review and replay tree),
+ * carries one consistent verdict, settles every earlier must-fix finding, and
+ * lists exactly the reviewed paths yields `pass` or `findings`; everything else
+ * is `incomplete`.
  */
 export function parseCommitVerdict(
   finalMessage: string | null,
-  review: Pick<CommitReview, "id" | "headSha" | "baseSha" | "files">,
+  review: MarkerTarget & Pick<CommitReview, "files">,
+  earlier: CommitFinding[] = [],
 ): CommitReviewOutcome {
   const message = (finalMessage ?? "").trim();
   if (message === "") {
@@ -361,6 +535,7 @@ export function parseCommitVerdict(
     detail: `unreadable verdict: ${detail}`,
     body: message,
   });
+  const followUp = review.priorReviewId !== null;
 
   const lines = message.split(/\r?\n/);
   const markers = [...message.matchAll(/<!--\s*slopcop-commit:([^>]*?)\s*-->/g)];
@@ -372,9 +547,16 @@ export function parseCommitVerdict(
       return [pair.slice(0, at), pair.slice(at + 1)] as const;
     }),
   );
-  if (fields.get("run") !== review.id) return incomplete(`the marker names run ${fields.get("run") ?? "none"}`);
-  if (fields.get("head") !== review.headSha) return incomplete(`the marker names head ${fields.get("head") ?? "none"}`);
-  if (fields.get("base") !== review.baseSha) return incomplete(`the marker names base ${fields.get("base") ?? "none"}`);
+  const expected: Array<[string, string | null]> = [
+    ["run", review.id],
+    ["head", review.headSha],
+    ["base", review.baseSha],
+    ["prior", followUp ? review.priorReviewId : null],
+    ["tree", followUp ? review.interdiffTree : null],
+  ];
+  for (const [key, value] of expected) {
+    if ((fields.get(key) ?? null) !== value) return incomplete(`the marker names ${key} ${fields.get(key) ?? "none"}`);
+  }
   const verdict = fields.get("verdict");
   if (verdict !== "pass" && verdict !== "findings") return incomplete(`the marker verdict is ${verdict ?? "missing"}`);
 
@@ -385,17 +567,47 @@ export function parseCommitVerdict(
   if (stated !== verdict) return incomplete(`the verdict line says '${stated}' but the marker says '${verdict}'`);
 
   const all = sections(lines.slice(0, -1));
+  const findings: CommitFinding[] = [];
+
+  if (followUp) {
+    const section = onlySection(all, EARLIER_FINDINGS_HEADING);
+    if (typeof section === "string") return incomplete(`the earlier-findings section is ${section}`);
+    const bullets = readBullets(section);
+    if (bullets === "invalid") return incomplete("the earlier-findings section is not a list of finding IDs");
+    const byId = new Map(earlier.map(finding => [finding.id, finding]));
+    const settled = new Set<string>();
+    for (const bullet of bullets === "none" ? [] : bullets) {
+      const match = EARLIER_RE.exec(bullet);
+      if (match === null) return incomplete(`an earlier finding is not marked resolved or open: ${bullet.split("\n")[0]}`);
+      const finding = byId.get(match[1]!);
+      if (finding === undefined) return incomplete(`the earlier-findings section names unknown finding ${match[1]}`);
+      if (settled.has(finding.id)) return incomplete(`earlier finding ${finding.id} is listed twice`);
+      settled.add(finding.id);
+      findings.push({ ...finding, state: match[2]!.toLowerCase() as CommitFinding["state"] });
+    }
+    const unsettled = earlier.filter(finding => !settled.has(finding.id)).map(finding => finding.id);
+    if (unsettled.length > 0) return incomplete(`earlier findings not settled: ${listPreview(unsettled)}`);
+  }
+
   const mustFix = onlySection(all, MUST_FIX_HEADING);
   if (typeof mustFix === "string") return incomplete(`the must-fix section is ${mustFix}`);
-  const mustFixText = mustFix.lines.map(line => line.trim()).filter(line => line !== "");
-  const mustFixCount = mustFixText.filter(line => BULLET_RE.test(line)).length;
-  if (verdict === "pass") {
-    if (mustFixText.length !== 1 || !/^none\.?$/i.test(mustFixText[0]!)) {
-      return incomplete("a pass verdict must list only 'None.' under must-fix findings");
-    }
-  } else if (mustFixCount === 0) {
-    return incomplete("a findings verdict lists no must-fix finding");
+  const mustFixBullets = readBullets(mustFix);
+  if (mustFixBullets === "invalid") return incomplete("the must-fix section must be bullets or only 'None.'");
+  const newMustFix = mustFixBullets === "none" ? [] : mustFixBullets;
+  newMustFix.forEach((text, index) => findings.push(toFinding(text, `${review.id}.F${index + 1}`, "must-fix", review.id)));
+
+  const notes = onlySection(all, NOTES_HEADING);
+  if (notes === "repeated") return incomplete("the notes section is repeated");
+  if (notes !== "missing") {
+    const noteBullets = readBullets(notes);
+    if (noteBullets === "invalid") return incomplete("the notes section must be bullets or only 'None.'");
+    (noteBullets === "none" ? [] : noteBullets)
+      .forEach((text, index) => findings.push(toFinding(text, `${review.id}.N${index + 1}`, "note", review.id)));
   }
+
+  const open = openMustFix({ findings }).length;
+  if (verdict === "pass" && open > 0) return incomplete(`a pass verdict with ${open} open must-fix finding(s)`);
+  if (verdict === "findings" && open === 0) return incomplete("a findings verdict with no open must-fix finding");
 
   const reviewed = onlySection(all, REVIEWED_FILES_HEADING);
   if (typeof reviewed === "string") return incomplete(`the reviewed-files section is ${reviewed}`);
@@ -406,7 +618,6 @@ export function parseCommitVerdict(
     if (bullet === null) return incomplete("the reviewed-files section has a line that is not a path bullet");
     listed.add(bullet[1]!.trim().replace(/^`(.*)`$/, "$1"));
   }
-  const expected = new Set(review.files);
   const missing = review.files.filter(path => !listed.has(path));
   if (missing.length > 0) {
     return {
@@ -415,9 +626,10 @@ export function parseCommitVerdict(
       body: message,
     };
   }
-  const extra = [...listed].filter(path => !expected.has(path));
+  const expectedPaths = new Set(review.files);
+  const extra = [...listed].filter(path => !expectedPaths.has(path));
   if (extra.length > 0) {
     return incomplete(`the reviewed-files section lists paths outside the range: ${listPreview(extra)}`);
   }
-  return { status: verdict, body: message };
+  return { status: verdict, body: message, findings };
 }

@@ -14,6 +14,11 @@ export const REVIEW_GIT_OPTIONS = [
   "-c", "merge.directoryRenames=conflict",
 ] as const;
 
+/** The `owner/repo` a GitHub remote URL names, or null for any other remote. */
+export function githubRepoOf(remote: string): string | null {
+  return /^(?:git@github\.com:|(?:ssh:\/\/git@github\.com|https:\/\/github(?:\.com|\.int\.exe\.xyz))\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(remote)?.[1] ?? null;
+}
+
 /** Why a review with an earlier verified head did not get an attached incremental patch. */
 export type IncrementalMiss =
   | "oversize"
@@ -57,5 +62,39 @@ export const reviewDeltaContract = defineRpcContract({
     ]),
   },
 });
+/**
+ * A later candidate for a reviewed change: the prior head's change replayed
+ * onto the new base gives `tree`; the candidate's difference from it is the fix.
+ */
+export const commitInterdiffContract = defineRpcContract({
+  commitInterdiff: {
+    input: z.object({
+      repo: z.string(),
+      sourcePath: z.string(),
+      priorHead: reviewSha,
+      priorBase: reviewSha,
+      base: reviewSha,
+      head: reviewSha,
+      maxLines: z.number().int().nonnegative(),
+    }),
+    output: z.discriminatedUnion("kind", [
+      // The candidate is the prior change on the new base, byte for byte.
+      z.object({ kind: z.literal("unchanged"), tree: reviewSha }),
+      z.object({
+        kind: z.literal("fix"),
+        tree: reviewSha,
+        files: z.array(z.string().min(1)).min(1),
+        lines: z.number().int().nonnegative(),
+      }),
+      z.object({
+        kind: z.literal("full"),
+        reason: z.enum(["git_error", "history_changed", "base_conflict", "large_fix", "binary_fix"]),
+        detail: z.string(),
+      }),
+    ]),
+  },
+});
+export type CommitInterdiff = z.infer<typeof commitInterdiffContract.commitInterdiff.output>;
+
 /** A comparison the review can use: an attached patch, or one the reviewer reads itself. */
 export type ReviewDelta = Exclude<z.infer<typeof reviewDeltaContract.reviewDelta.output>, { kind: "miss" }>;

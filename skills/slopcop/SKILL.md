@@ -75,14 +75,17 @@ bb slopcop dispatch <rule> <pr> [--force] [--include-draft]
 bb slopcop rules edit|enable|disable|rm <rule>
 ```
 
-To review an exact commit range with no pull request (for example from a
+To review an exact commit candidate with no pull request (for example from a
 landing command), use `bb slopcop commit-review start <rule> --head <sha>
---base <sha> --branch <branch> --json`, then poll `bb slopcop commit-review
-show <id> --wait 120 --json` until `status` is `pass`, `findings` or
-`incomplete`. It posts nothing. The branch must point at the head in the rule's
-repository, and the base must be an ancestor of the head. Only `pass`
-with matching `headSha` and `baseSha` means the whole range was reviewed with
-no must-fix finding. See the README's Commit reviews section.
+--base <sha> --branch <branch> --change-key <key> --json`, then poll
+`bb slopcop commit-review show <id> --wait 120 --json` until `status` is
+`pass`, `findings` or `incomplete`. It posts nothing. The branch must point at
+the head in the rule's repository, and the base must be an ancestor of the
+head. Use the same `--change-key` for every candidate of one change. Later
+candidates then carry the verdict (pure rebase) or get a follow-up limited to
+the fix when the fix is 200 lines or fewer, instead of a new full review.
+Findings carry stable IDs in `findings` and `openMustFix`. See the README's
+Commit reviews section.
 
 `check` explains why a rule did not match and shows waits or supersession.
 Use `--settle-minutes` to delay only commit-triggered reviews; readiness and

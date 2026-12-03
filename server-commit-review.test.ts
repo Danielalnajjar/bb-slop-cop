@@ -43,35 +43,58 @@ function stubGithub(options: { tip?: string; mergeBase?: string } = {}): string[
   return calls;
 }
 
-function verdict(id: string, word: "pass" | "findings", files = FILES): string {
+function verdict(
+  id: string,
+  word: "pass" | "findings",
+  files = FILES,
+  follow?: { prior: string; tree: string; earlier: string[]; head?: string; base?: string },
+): string {
   return [
     `SlopCop commit verdict: ${word}`,
     "",
+    ...(follow === undefined ? [] : ["## Earlier findings", "", ...follow.earlier, ""]),
     "## Must-fix findings",
     "",
-    word === "pass" ? "None." : "- `src/a.ts:4` — **Charge once.** The retry charges twice.",
+    word === "pass" || follow !== undefined ? "None." : "- `src/a.ts:4` — **Charge once.** The retry charges twice.",
     "",
     "## Reviewed files",
     "",
     ...files.map(path => `- ${path}`),
     "",
-    commitMarker({ id, headSha: HEAD, baseSha: BASE }, word),
+    commitMarker({
+      id, headSha: follow?.head ?? HEAD, baseSha: follow?.base ?? BASE,
+      priorReviewId: follow?.prior ?? null, interdiffTree: follow?.tree ?? null,
+    }, word),
   ].join("\n");
 }
 
-async function setup(options: { tip?: string; mergeBase?: string } = {}) {
+async function setup(options: { tip?: string; mergeBase?: string; interdiff?: () => unknown } = {}) {
   vi.useFakeTimers();
   const gh = stubGithub(options);
-  const host = createFakePluginHost({ settings: { pollSeconds: 15 } });
+  const host = createFakePluginHost({
+    settings: { pollSeconds: 15 },
+    experimental_callHostRpc: () => {
+      if (options.interdiff === undefined) throw new Error("no host RPC expected");
+      return options.interdiff();
+    },
+  });
   const { harness } = host;
   harness.inspection.sdk.stub("threads.queue.list", () => []);
   harness.inspection.sdk.stub("threads.archive", () => ({ ok: true }));
   harness.inspection.sdk.stub("threads.stop", () => ({ ok: true }));
-  harness.inspection.sdk.stub("threads.spawn", () =>
-    makeThreadResponse({ id: THREAD, status: "starting", providerId: "codex" }));
+  // The first review thread is THREAD; later ones are numbered.
+  let spawned = 0;
+  let latestThread = THREAD;
+  harness.inspection.sdk.stub("threads.spawn", () => {
+    latestThread = spawned++ === 0 ? THREAD : `${THREAD}_${spawned}`;
+    return makeThreadResponse({ id: latestThread, status: "starting", providerId: "codex" });
+  });
   harness.inspection.sdk.stub("threads.get", ({ threadId }) =>
     makeThreadResponse({ id: threadId, status: "idle", providerId: "codex" }));
   harness.inspection.sdk.stub("threads.events.list", () => []);
+  harness.inspection.sdk.stub("projects.get", () => ({
+    id: "project", sources: [{ hostId: "host_a", path: "/src/widgets", isDefault: true }],
+  }) as never);
   await plugin(host.bb);
   const service = harness.behavior.runService("watcher");
   await vi.advanceTimersByTimeAsync(0);
@@ -81,15 +104,15 @@ async function setup(options: { tip?: string; mergeBase?: string } = {}) {
       environment: { type: "host", hostId: "host_a", workspace: { type: "project-checkout" } } },
   } });
   const cli = async (...argv: string[]) => harness.behavior.runCli(["commit-review", ...argv]);
-  const start = async () => {
-    const result = await cli("start", "pr-review", "--head", HEAD, "--base", BASE, "--branch", BRANCH, "--json");
+  const start = async (key = "feature-x") => {
+    const result = await cli("start", "pr-review", "--head", HEAD, "--base", BASE, "--branch", BRANCH, "--change-key", key, "--json");
     expect(result.exitCode).toBe(0);
-    return JSON.parse(result.stdout ?? "") as { id: string; status: string };
+    return JSON.parse(result.stdout ?? "") as { id: string; status: string; mode: string };
   };
   const show = async (id: string) => JSON.parse((await cli("show", id, "--json")).stdout ?? "") as Record<string, unknown>;
   const idle = async (text: string | null) => {
     await harness.behavior.emitThreadEvent("thread.idle", {
-      thread: makeThreadResponse({ id: THREAD, status: "idle", providerId: "codex" }),
+      thread: makeThreadResponse({ id: latestThread, status: "idle", providerId: "codex" }),
       lastAssistantText: text,
     });
     await vi.advanceTimersByTimeAsync(0);
@@ -111,7 +134,10 @@ describe("commit reviews", () => {
     const t = await setup();
     try {
       const started = await t.start();
-      expect(started).toMatchObject({ status: "running", headSha: HEAD, baseSha: BASE, threadId: THREAD, filesChanged: 2 });
+      expect(started).toMatchObject({
+        status: "running", mode: "full", changeKey: "feature-x", priorReviewId: null, scopeNote: null,
+        headSha: HEAD, baseSha: BASE, threadId: THREAD, filesChanged: 2,
+      });
       const spawn = t.harness.inspection.sdk.callsTo("threads.spawn")[0]![0] as {
         prompt: string;
         environment: unknown;
@@ -132,7 +158,7 @@ describe("commit reviews", () => {
       await t.idle(verdict(started.id, "pass"));
 
       expect(await t.show(started.id)).toMatchObject({
-        status: "pass", verdict: "pass", headSha: HEAD, baseSha: BASE, detail: null,
+        status: "pass", verdict: "pass", headSha: HEAD, baseSha: BASE, detail: null, findings: [], openMustFix: [],
         provider: "codex", model: "gpt-test", modelSource: "requested",
       });
       expect(t.harness.inspection.sdk.callsTo("threads.archive")).toEqual([[{ threadId: THREAD }]]);
@@ -155,6 +181,8 @@ describe("commit reviews", () => {
       await t.idle(verdict(id, "findings"));
       expect(await t.show(id)).toMatchObject({
         status: "findings", verdict: "findings", model: "gpt-smaller", modelSource: "fallback",
+        openMustFix: [`${id}.F1`],
+        findings: [{ id: `${id}.F1`, severity: "must-fix", state: "open", path: "src/a.ts:4", title: "Charge once", raisedIn: id }],
       });
       expect((await t.show(id)).body).toContain("Charge once.");
     } finally {
@@ -281,7 +309,7 @@ describe("commit reviews", () => {
   it("refuses a branch that does not point at head, before any thread starts", async () => {
     const t = await setup({ tip: "c".repeat(40) });
     try {
-      const result = await t.cli("start", "pr-review", "--head", HEAD, "--base", BASE, "--branch", BRANCH);
+      const result = await t.cli("start", "pr-review", "--head", HEAD, "--base", BASE, "--branch", BRANCH, "--change-key", "feature-x");
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toContain("not head");
       expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
@@ -294,7 +322,7 @@ describe("commit reviews", () => {
   it("refuses a base that is not an ancestor of head", async () => {
     const t = await setup({ mergeBase: "c".repeat(40) });
     try {
-      const result = await t.cli("start", "pr-review", "--head", HEAD, "--base", BASE, "--branch", BRANCH);
+      const result = await t.cli("start", "pr-review", "--head", HEAD, "--base", BASE, "--branch", BRANCH, "--change-key", "feature-x");
       expect(result).toMatchObject({ exitCode: 1 });
       expect(result.stderr).toContain("not an ancestor");
     } finally {
@@ -303,9 +331,11 @@ describe("commit reviews", () => {
   });
 
   it.each([
-    [["--head", "abc", "--base", BASE, "--branch", BRANCH], "--head must be a full"],
-    [["--head", HEAD, "--base", BASE.toUpperCase(), "--branch", BRANCH], "--base must be a full"],
-    [["--head", HEAD, "--base", BASE], "--branch is required"],
+    [["--head", "abc", "--base", BASE, "--branch", BRANCH, "--change-key", "k"], "--head must be a full"],
+    [["--head", HEAD, "--base", BASE.toUpperCase(), "--branch", BRANCH, "--change-key", "k"], "--base must be a full"],
+    [["--head", HEAD, "--base", BASE, "--change-key", "k"], "--branch is required"],
+    [["--head", HEAD, "--base", BASE, "--branch", BRANCH], "--change-key is required"],
+    [["--head", HEAD, "--base", BASE, "--branch", BRANCH, "--change-key", "k", "--patch-id", "xyz"], "--patch-id must be"],
   ])("refuses malformed arguments %#", async (args, message) => {
     const t = await setup();
     try {
@@ -323,7 +353,7 @@ describe("commit reviews", () => {
       throw new Error("no such project");
     });
     try {
-      const result = await t.cli("start", "pr-review", "--head", HEAD, "--base", BASE, "--branch", BRANCH);
+      const result = await t.cli("start", "pr-review", "--head", HEAD, "--base", BASE, "--branch", BRANCH, "--change-key", "feature-x");
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toContain("the review did not start: no such project");
       const [review] = JSON.parse((await t.cli("list", "--json")).stdout ?? "") as { status: string }[];
@@ -362,6 +392,140 @@ describe("commit reviews", () => {
   });
 });
 
+
+describe("later candidates for the same change", () => {
+  const TREE = "d".repeat(40);
+
+  async function firstFindings(t: Awaited<ReturnType<typeof setup>>) {
+    const first = await t.start();
+    await t.idle(verdict(first.id, "findings"));
+    return first.id;
+  }
+
+  it("carries the verdict and open findings onto a pure rebase without a thread", async () => {
+    let calls = 0;
+    const t = await setup({ interdiff: () => {
+      calls += 1;
+      return { kind: "unchanged", tree: TREE };
+    } });
+    try {
+      const priorId = await firstFindings(t);
+      const carried = await t.start();
+      expect(carried).toMatchObject({
+        mode: "carried", status: "findings", verdict: "findings", priorReviewId: priorId,
+        openMustFix: [`${priorId}.F1`], provider: "codex", model: "gpt-test", threadId: null,
+      });
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+      expect(calls).toBe(1);
+      expect(t.harness.inspection.experimental_hostRpcCalls[0]).toMatchObject({
+        method: "commitInterdiff", hostId: "host_a",
+        input: { repo: "acme/widgets", sourcePath: "/src/widgets", priorHead: HEAD, priorBase: BASE, base: BASE, head: HEAD, maxLines: 200 },
+      });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("follows up on a small fix: settles the earlier findings and reviews only the fix", async () => {
+    const t = await setup({ interdiff: () => ({ kind: "fix", tree: TREE, files: ["src/a.ts"], lines: 12 }) });
+    try {
+      const priorId = await firstFindings(t);
+      const follow = await t.start();
+      expect(follow).toMatchObject({ mode: "follow-up", status: "running", priorReviewId: priorId, filesChanged: 1 });
+      const prompt = (t.harness.inspection.sdk.callsTo("threads.spawn")[1]![0] as { prompt: string }).prompt;
+      expect(prompt).toContain(`- ${priorId}.F1 — \`src/a.ts:4\` — **Charge once.**`);
+      expect(prompt).toContain(`merge-tree --write-tree --no-messages --merge-base ${BASE} ${BASE} ${HEAD}`);
+      expect(prompt).toContain("Previous verified head: " + HEAD);
+      expect(prompt).toContain(`prior=${priorId} tree=${TREE}`);
+
+      await t.idle(verdict(follow.id, "pass", ["src/a.ts"], { prior: priorId, tree: TREE, earlier: [`- ${priorId}.F1 — resolved — charges once`] }));
+      expect(await t.show(follow.id)).toMatchObject({
+        status: "pass", openMustFix: [],
+        findings: [{ id: `${priorId}.F1`, state: "resolved", raisedIn: priorId }],
+      });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("keeps an earlier finding open under its ID until a follow-up resolves it", async () => {
+    const t = await setup({ interdiff: () => ({ kind: "fix", tree: TREE, files: ["src/a.ts"], lines: 3 }) });
+    try {
+      const priorId = await firstFindings(t);
+      const second = await t.start();
+      await t.idle(verdict(second.id, "findings", ["src/a.ts"], { prior: priorId, tree: TREE, earlier: [`- ${priorId}.F1 — open — still twice`] }));
+      expect(await t.show(second.id)).toMatchObject({ status: "findings", openMustFix: [`${priorId}.F1`] });
+      const third = await t.start();
+      expect(third).toMatchObject({ mode: "follow-up", priorReviewId: second.id });
+      const prompt = (t.harness.inspection.sdk.callsTo("threads.spawn")[2]![0] as { prompt: string }).prompt;
+      expect(prompt).toContain(`- ${priorId}.F1 —`);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("is incomplete when a follow-up leaves an earlier finding unsettled", async () => {
+    const t = await setup({ interdiff: () => ({ kind: "fix", tree: TREE, files: ["src/a.ts"], lines: 3 }) });
+    try {
+      const priorId = await firstFindings(t);
+      const follow = await t.start();
+      await t.idle(verdict(follow.id, "pass", ["src/a.ts"], { prior: priorId, tree: TREE, earlier: ["None."] }));
+      expect(await t.show(follow.id)).toMatchObject({ status: "incomplete", detail: expect.stringContaining("not settled") });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it.each([
+    [{ kind: "full", reason: "large_fix", detail: "the fix changes 450 lines, more than 200" }, "large_fix: the fix changes 450 lines, more than 200"],
+    [{ kind: "full", reason: "base_conflict", detail: "conflicts" }, "base_conflict: conflicts"],
+  ])("reviews in full when the comparison says so (%#)", async (result, note) => {
+    const t = await setup({ interdiff: () => result });
+    try {
+      await firstFindings(t);
+      expect(await t.start()).toMatchObject({ mode: "full", priorReviewId: null, scopeNote: note, filesChanged: 2 });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("reviews in full when the review machine cannot compare", async () => {
+    const t = await setup({ interdiff: () => {
+      throw new Error("host offline");
+    } });
+    try {
+      await firstFindings(t);
+      const full = await t.start();
+      expect(full).toMatchObject({ mode: "full", scopeNote: expect.stringContaining("host offline") });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("compares only with a verdict for the same change key", async () => {
+    const t = await setup({ interdiff: () => ({ kind: "unchanged", tree: TREE }) });
+    try {
+      await firstFindings(t);
+      expect(await t.start("other-branch")).toMatchObject({ mode: "full", priorReviewId: null, status: "running" });
+      expect(t.harness.inspection.experimental_hostRpcCalls).toHaveLength(0);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("does not compare with an incomplete review", async () => {
+    const t = await setup({ interdiff: () => ({ kind: "unchanged", tree: TREE }) });
+    try {
+      const first = await t.start();
+      await t.idle(null);
+      expect(await t.show(first.id)).toMatchObject({ status: "incomplete" });
+      expect(await t.start()).toMatchObject({ mode: "full", priorReviewId: null });
+    } finally {
+      await t.stop();
+    }
+  });
+});
+
 describe("commit review recovery", () => {
   it("finishes a review whose thread ended while the plugin was not loaded", async () => {
     vi.useFakeTimers();
@@ -377,8 +541,10 @@ describe("commit review recovery", () => {
     const store = createCommitReviewStore(host.bb.storage.database() as never);
     await plugin(host.bb);
     const base = {
-      ruleId: "rule_1", ruleName: "pr-review", repo: "acme/widgets", headSha: HEAD, baseSha: BASE,
-      branch: BRANCH, files: FILES, status: "running" as const, verdict: null, body: null, detail: null,
+      ruleId: "rule_1", ruleName: "pr-review", repo: "acme/widgets", changeKey: "feature-x", patchId: null,
+      headSha: HEAD, baseSha: BASE, branch: BRANCH, mode: "full" as const, priorReviewId: null,
+      interdiffTree: null, scopeNote: null, files: FILES, status: "running" as const, verdict: null,
+      findings: [], body: null, detail: null,
       provider: "codex", model: "gpt-test", modelSource: "requested" as const, startedAt: 1, finishedAt: null,
     };
     store.insert({ ...base, id: "commit_done", threadId: "thr_done" });
