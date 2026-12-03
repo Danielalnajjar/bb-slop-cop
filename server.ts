@@ -15,7 +15,17 @@ import { z } from "zod";
 import { createGhClient, type GhClient, type GhComment } from "./lib/gh";
 import { createStore, MIGRATIONS, SUPERSEDED_DETAIL, WAITING_CANCELLED_DETAIL, type ProvisionDispatchOptions, type Store } from "./lib/db";
 import { buildPrompt, buildThreadTitle, type DispatchContext } from "./lib/dispatch";
-import { buildReviewEnvironment, resolveReviewMachine } from "./lib/review-input";
+import { buildReviewEnvironment, pinnedReviewEnvironment, resolveReviewMachine } from "./lib/review-input";
+import {
+  assertSha,
+  buildCommitPrompt,
+  COMMIT_REVIEW_MAX_WAIT_SECONDS,
+  createCommitReviewStore,
+  parseCommitVerdict,
+  readCommitTarget,
+  type CommitReview,
+  type CommitReviewOutcome,
+} from "./lib/commit-review";
 import {
   buildLeanCodexArgs,
   buildLeanCodexEnvEntries,
@@ -276,6 +286,7 @@ export default async function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
   bb.storage.migrate(db, MIGRATIONS);
   const store: Store = createStore(db as never);
+  const commitReviews = createCommitReviewStore(db as never);
   const reviewHost = bb.hosts.experimental_client({ contract: slopcopHostContract });
 
   const THREAD_ORIGIN_CACHE_MAX = 512;
@@ -973,6 +984,36 @@ export default async function plugin(bb: BbPluginApi) {
     bb.log.info(`run ${run.id} (${rule.name} #${pullRequest.number}) -> ${store.getRun(run.id)?.status} (carried from ${priorHeadSha.slice(0, 7)})`);
   }
 
+  /**
+   * The rule's stored composer request, ready for `threads.spawn`.
+   *
+   * `spawn` takes prompt XOR input. The composer stores its draft under
+   * `input`, so it is dropped — the prompt SlopCop builds is what runs.
+   * `executionInputSources` tells the server which fields the caller chose
+   * explicitly; anything not marked explicit falls back to the project's
+   * remembered default. The composer omits `providerId` there, so replaying
+   * its request verbatim silently dropped our provider and resolved the
+   * project's instead — which then rejected the (valid) model as unknown.
+   * Anything we actually send is by definition an explicit choice.
+   */
+  function spawnExecution(request: NonNullable<Rule["request"]>): Record<string, unknown> {
+    const { input: _draftInput, ...execution } = request as Record<string, unknown>;
+    const sources: Record<string, string> = {
+      ...((execution.executionInputSources as Record<string, string>) ?? {}),
+    };
+    for (const field of [
+      "providerId",
+      "model",
+      "reasoningLevel",
+      "serviceTier",
+      "permissionMode",
+    ]) {
+      if (execution[field] !== undefined) sources[field] = "explicit";
+    }
+    execution.executionInputSources = sources;
+    return execution;
+  }
+
   async function startReview(
     rule: Rule,
     pullRequest: PullRequest,
@@ -1045,32 +1086,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     let preparingInputs = false;
     try {
-      // `spawn` takes prompt XOR input. The composer stores its draft under
-      // `input`, so it must be dropped here — the prompt SlopCop builds from
-      // the rule + PR context is what actually runs.
-      const { input: _draftInput, ...execution } = rule.request as Record<
-        string,
-        unknown
-      >;
-      // `executionInputSources` tells the server which fields the caller chose
-      // explicitly; anything not marked explicit falls back to the project's
-      // remembered default. The composer omits `providerId` there, so replaying
-      // its request verbatim silently dropped our provider and resolved the
-      // project's instead — which then rejected the (valid) model as unknown.
-      // Anything we actually send is by definition an explicit choice.
-      const sources: Record<string, string> = {
-        ...((execution.executionInputSources as Record<string, string>) ?? {}),
-      };
-      for (const field of [
-        "providerId",
-        "model",
-        "reasoningLevel",
-        "serviceTier",
-        "permissionMode",
-      ]) {
-        if (execution[field] !== undefined) sources[field] = "explicit";
-      }
-      execution.executionInputSources = sources;
+      const execution = spawnExecution(rule.request);
       const sectionId = resolveThreadSectionId(
         defaultThreadSection,
         defaultThreadSection.length > 0
@@ -2132,7 +2148,13 @@ export default async function plugin(bb: BbPluginApi) {
   ): Promise<void> {
     const inProgress = finalizing.get(threadId);
     if (inProgress !== undefined) return inProgress;
-    const promise = finishRunOnce(threadId, finalMessage, noVerdict, recoverLiveOutput).finally(() => {
+    const commit = commitReviews.findByThread(threadId);
+    const work = commit === null
+      ? finishRunOnce(threadId, finalMessage, noVerdict, recoverLiveOutput)
+      : commit.status === "running"
+        ? finishCommitReview(commit, finalMessage, noVerdict)
+        : Promise.resolve();
+    const promise = work.finally(() => {
       finalizing.delete(threadId);
     });
     finalizing.set(threadId, promise);
@@ -2215,7 +2237,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   function hasReviewInProgress(threadId: string): boolean {
     const run = store.findRunByThread(threadId);
-    return run !== null && isReviewInProgress(run);
+    if (run !== null) return isReviewInProgress(run);
+    return commitReviews.findByThread(threadId)?.status === "running";
   }
 
   /**
@@ -2271,6 +2294,7 @@ export default async function plugin(bb: BbPluginApi) {
    * exactly the code an announced one is.
    */
   async function reconcileUnfinishedRuns(): Promise<void> {
+    await reconcileCommitReviews();
     for (const gateRun of store.listRunningGateRuns()) {
       const detail = "plugin reloaded before gate finished";
       store.updateGateRun(gateRun.id, {
@@ -2457,6 +2481,229 @@ export default async function plugin(bb: BbPluginApi) {
     }
     await finishRun(run.threadId, null, CANCELLED_DETAIL);
     await stopReviewThread(run.threadId);
+  }
+
+  // --- commit reviews (no pull request) ------------------------------------
+  //
+  // A rule's review of one exact base..head range, for a caller (the landing
+  // command) that reads a verdict instead of PR comments. It shares the rule's
+  // agent configuration and prompt, and nothing else: no comment, no Check,
+  // no run row, no dedupe. Every path that does not end in a parsed verdict
+  // records `incomplete`.
+
+  /** Commit reviews this process is still starting; reconcile leaves them alone. */
+  const commitStarting = new Set<string>();
+
+  /** The provider and model that actually ran the review, as far as BB records them. */
+  async function commitReviewer(review: CommitReview): Promise<{
+    provider: string | null;
+    model: string | null;
+    modelSource: CommitReview["modelSource"];
+  }> {
+    const threadId = review.threadId;
+    if (threadId === null) return { provider: null, model: null, modelSource: null };
+    let provider: string | null = null;
+    try {
+      provider = (await waitForWork(() => bb.sdk.threads.get({ threadId }))).providerId ?? null;
+    } catch (error) {
+      watcherSignal?.throwIfAborted();
+      bb.log.warn(`could not read the provider of commit review ${review.id}: ${
+        error instanceof Error ? error.message : String(error)
+      }`);
+    }
+    // The requested model names the rule's provider; it says nothing about another.
+    if (provider === null || provider !== review.provider) return { provider, model: null, modelSource: null };
+    try {
+      const fallbacks = await waitForWork(() => bb.sdk.threads.events.list({
+        threadId,
+        types: ["provider/modelFallback"],
+      }));
+      const fallback = (fallbacks.at(-1)?.data as { fallbackModel?: unknown } | undefined)?.fallbackModel;
+      return typeof fallback === "string" && fallback.length > 0
+        ? { provider, model: fallback, modelSource: "fallback" }
+        : { provider, model: review.model, modelSource: "requested" };
+    } catch (error) {
+      watcherSignal?.throwIfAborted();
+      bb.log.warn(`could not read model fallbacks of commit review ${review.id}: ${
+        error instanceof Error ? error.message : String(error)
+      }`);
+      return { provider, model: null, modelSource: null };
+    }
+  }
+
+  async function finishCommitReview(
+    review: CommitReview,
+    finalMessage: string | null,
+    noVerdict: string | null,
+    stopThread = false,
+  ): Promise<void> {
+    const outcome: CommitReviewOutcome = noVerdict !== null
+      ? { status: "incomplete", detail: noVerdict, body: finalMessage }
+      : parseCommitVerdict(finalMessage, review);
+    if (commitReviews.finish(review.id, outcome, await commitReviewer(review))) {
+      bb.log.info(
+        `commit review ${review.id} (${review.ruleName} ${review.repo}@${review.headSha.slice(0, 12)}): ${outcome.status}${
+          outcome.status === "incomplete" ? ` — ${outcome.detail}` : ""
+        }`,
+      );
+      announce();
+    }
+    const threadId = review.threadId;
+    if (threadId === null) return;
+    if (stopThread) await stopReviewThread(threadId);
+    await waitForWork(() => archiveReviewThread(bb, threadId));
+  }
+
+  async function startCommitReview(
+    rule: Rule,
+    target: { headSha: string; baseSha: string; branch: string },
+  ): Promise<CommitReview> {
+    if (!rule.enabled) throw new Error(`rule '${rule.name}' is disabled`);
+    const request = rule.request;
+    if (request === null) {
+      throw new Error(`rule '${rule.name}' has no agent configuration — open it in the SlopCop panel and save it once`);
+    }
+    if (ghLogin === null) throw new Error("SlopCop's gh is not authenticated; see `bb slopcop status`");
+    const ghRequest: GhClient["request"] = (...args) => waitForWork(() => gh.request(...args));
+    const files = await readCommitTarget(ghRequest, { repo: rule.repo, ...target });
+    const review: CommitReview = {
+      id: newId("commit"),
+      ruleId: rule.id,
+      ruleName: rule.name,
+      repo: rule.repo,
+      ...target,
+      files,
+      status: "running",
+      verdict: null,
+      body: null,
+      detail: null,
+      threadId: null,
+      provider: request.providerId,
+      model: request.model,
+      modelSource: "requested",
+      startedAt: Date.now(),
+      finishedAt: null,
+    };
+    commitStarting.add(review.id);
+    commitReviews.insert(review);
+    try {
+      const { defaultThreadSection } = await readSettings();
+      const sectionId = resolveThreadSectionId(
+        defaultThreadSection,
+        defaultThreadSection.length > 0
+          ? await waitForWork(() => bb.sdk.threadSections.list())
+          : [],
+      );
+      // The worktree provider fetches only `origin/<branch>`; the prompt's
+      // input check then requires HEAD to equal the head SHA.
+      const environment = await waitForWork(() =>
+        pinnedReviewEnvironment(bb.sdk, request, `origin/${target.branch}`),
+      );
+      const thread = await waitForWork(() => bb.sdk.threads.spawn({
+        ...spawnExecution(request),
+        environment,
+        prompt: buildCommitPrompt(rule, review),
+        title: `SlopCop commit: ${rule.name} — ${target.headSha.slice(0, 12)} [${review.id}]`,
+        visibility: rule.visibility,
+        ...(sectionId === undefined ? {} : { sectionId }),
+      } as never));
+      const threadId = (thread as { id: string }).id;
+      commitReviews.setThread(review.id, threadId);
+      announce();
+      bb.log.info(`started commit review ${review.id} (${rule.name} ${rule.repo}@${target.headSha.slice(0, 12)}) -> ${threadId}`);
+      // The terminal event may have arrived before spawn returned the ID.
+      const pending = pendingFinish.get(threadId);
+      pendingFinish.delete(threadId);
+      if (pending !== undefined) {
+        await finishCommitReview({ ...review, threadId }, pending.finalMessage, pending.noVerdict);
+      }
+      return commitReviews.get(review.id)!;
+    } catch (error) {
+      const detail = `the review did not start: ${error instanceof Error ? error.message : String(error)}`;
+      commitReviews.finish(review.id, { status: "incomplete", detail, body: null }, {
+        provider: null,
+        model: null,
+        modelSource: null,
+      });
+      announce();
+      throw new Error(`${detail} (commit review ${review.id})`);
+    } finally {
+      commitStarting.delete(review.id);
+    }
+  }
+
+  async function cancelCommitReview(review: CommitReview): Promise<CommitReview> {
+    if (review.status !== "running") {
+      throw new Error(`commit review ${review.id} already finished: ${review.status}`);
+    }
+    await finishCommitReview(review, null, "cancelled by caller", true);
+    return commitReviews.get(review.id)!;
+  }
+
+  /** Commit reviews whose thread ended while this plugin was not loaded. */
+  async function reconcileCommitReviews(): Promise<void> {
+    for (const review of commitReviews.listRunning()) {
+      if (commitStarting.has(review.id)) continue;
+      const threadId = review.threadId;
+      try {
+        if (threadId === null) {
+          await finishCommitReview(review, null, "the plugin stopped before the review thread started");
+          continue;
+        }
+        const thread = (await waitForWork(() => bb.sdk.threads.get({ threadId }))) as {
+          status: string;
+          archivedAt?: number | null;
+          deletedAt?: number | null;
+        };
+        const outcome = reviewThreadOutcome(thread);
+        if (outcome.kind === "running") continue;
+        if (outcome.kind === "finished") {
+          const output = (await waitForWork(() => bb.sdk.threads.output({ threadId }))).output;
+          await finishCommitReview(review, output, null);
+          continue;
+        }
+        if (thread.status === "error" && (await retryQueuedFor(threadId))) continue;
+        await finishCommitReview(review, null, outcome.reason ?? (await describeThreadFailure(threadId, null)));
+      } catch (error) {
+        watcherSignal?.throwIfAborted();
+        bb.log.warn(`could not reconcile commit review ${review.id}: ${
+          error instanceof Error ? error.message : String(error)
+        }`);
+      }
+    }
+  }
+
+  function commitReviewOutput(review: CommitReview) {
+    return {
+      id: review.id,
+      repo: review.repo,
+      rule: review.ruleName,
+      headSha: review.headSha,
+      baseSha: review.baseSha,
+      branch: review.branch,
+      status: review.status,
+      verdict: review.verdict,
+      body: review.body,
+      detail: review.detail,
+      threadId: review.threadId,
+      provider: review.provider,
+      model: review.model,
+      modelSource: review.modelSource,
+      filesChanged: review.files.length,
+      startedAt: review.startedAt,
+      finishedAt: review.finishedAt,
+    };
+  }
+
+  function describeCommitReview(review: CommitReview): string {
+    const lines = [
+      `${review.id}  ${review.status}  ${review.ruleName}  ${review.repo}`,
+      `head ${review.headSha}  base ${review.baseSha}  (${review.files.length} paths, branch ${review.branch})`,
+      `reviewer: ${review.provider ?? "unknown"} ${review.model ?? ""}${review.modelSource === "fallback" ? " (fallback)" : ""}`.trimEnd(),
+      ...(review.threadId === null ? [] : [`thread: ${review.threadId}`]),
+      ...(review.detail === null ? [] : [`detail: ${review.detail}`]),
+    ];
+    return review.body === null ? lines.join("\n") : `${lines.join("\n")}\n\n${review.body}`;
   }
 
   // --- shared helpers for rpc + cli ---------------------------------------
@@ -2777,6 +3024,12 @@ export default async function plugin(bb: BbPluginApi) {
         summary: "Show gh auth and watched repos",
         usage: "bb slopcop status",
       },
+      {
+        name: "commit-review",
+        summary: "Review an exact base..head commit range with no pull request; posts nothing",
+        usage:
+          `bb slopcop commit-review start <rule> --head <sha> --base <sha> --branch <branch> [--json] | show <id> [--wait <seconds ≤${COMMIT_REVIEW_MAX_WAIT_SECONDS}>] [--json] | cancel <id> [--json] | list [--limit N] [--json]`,
+      },
     ],
     async run(argv) {
       const flag = (name: string): string | undefined => {
@@ -2794,6 +3047,60 @@ export default async function plugin(bb: BbPluginApi) {
         // fall through to the usage error.
         const sub =
           rawSub !== undefined && rawSub.startsWith("--") ? undefined : rawSub;
+
+        if (command === "commit-review") {
+          const usage =
+            `Usage: bb slopcop commit-review start <rule> --head <sha> --base <sha> --branch <branch> [--json]\n` +
+            `       bb slopcop commit-review show <id> [--wait <seconds ≤${COMMIT_REVIEW_MAX_WAIT_SECONDS}>] [--json]\n` +
+            `       bb slopcop commit-review cancel <id> [--json]\n` +
+            `       bb slopcop commit-review list [--limit N] [--json]`;
+          const print = (review: CommitReview) =>
+            ok(json ? JSON.stringify(commitReviewOutput(review), null, 2) : describeCommitReview(review));
+          const find = (id: string | undefined) => {
+            const review = id === undefined || id.startsWith("--") ? null : commitReviews.get(id);
+            if (review === null) throw new Error(`no commit review '${id ?? ""}'`);
+            return review;
+          };
+          if (sub === "start") {
+            const ruleRef = argv[2];
+            if (ruleRef === undefined || ruleRef.startsWith("--")) return fail(usage);
+            const branch = flag("branch");
+            if (branch === undefined) return fail("--branch is required: the branch in the repository whose tip is --head");
+            return print(await startCommitReview(resolveRule(ruleRef), {
+              headSha: assertSha(flag("head"), "head"),
+              baseSha: assertSha(flag("base"), "base"),
+              branch,
+            }));
+          }
+          if (sub === "show") {
+            let review = find(argv[2]);
+            const waitFlag = flag("wait");
+            if (waitFlag !== undefined) {
+              const seconds = Number(waitFlag);
+              if (!Number.isInteger(seconds) || seconds < 0 || seconds > COMMIT_REVIEW_MAX_WAIT_SECONDS) {
+                return fail(`--wait must be a whole number of seconds from 0 to ${COMMIT_REVIEW_MAX_WAIT_SECONDS}`);
+              }
+              const deadline = Date.now() + seconds * 1000;
+              while (review.status === "running" && Date.now() < deadline) {
+                await sleep(Math.min(1000, deadline - Date.now()), watcherSignal);
+                review = commitReviews.get(review.id)!;
+              }
+            }
+            return print(review);
+          }
+          if (sub === "cancel") return print(await cancelCommitReview(find(argv[2])));
+          if (sub === undefined || sub === "list") {
+            const limit = Number(flag("limit") ?? 20);
+            if (!Number.isInteger(limit) || limit < 1) return fail("--limit must be a positive whole number");
+            const reviews = commitReviews.list(limit);
+            if (json) return ok(JSON.stringify(reviews.map(commitReviewOutput), null, 2));
+            if (reviews.length === 0) return ok("No commit reviews yet.");
+            return ok(reviews.map(review =>
+              `${review.id}  ${review.status}  ${review.ruleName}  ${review.headSha.slice(0, 12)}  base ${review.baseSha.slice(0, 12)}`,
+            ).join("\n"));
+          }
+          return fail(usage);
+        }
 
         if (command === "status") {
           const values = await readSettings();
@@ -3392,7 +3699,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
 
         return fail(
-          "Usage: bb slopcop <rules|gates|runs|show|verify|check|dispatch|status> …\nRun `bb slopcop rules` or `bb slopcop gates` to list entries.",
+          "Usage: bb slopcop <rules|gates|runs|show|verify|check|dispatch|commit-review|status> …\nRun `bb slopcop rules` or `bb slopcop gates` to list entries.",
         );
       } catch (error) {
         return fail(error instanceof Error ? error.message : String(error));

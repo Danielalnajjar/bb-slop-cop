@@ -75,6 +75,15 @@ bb slopcop dispatch <rule> <pr> [--force] [--include-draft]
 bb slopcop rules edit|enable|disable|rm <rule>
 ```
 
+To review an exact commit range with no pull request (for example from a
+landing command), use `bb slopcop commit-review start <rule> --head <sha>
+--base <sha> --branch <branch> --json`, then poll `bb slopcop commit-review
+show <id> --wait 120 --json` until `status` is `pass`, `findings` or
+`incomplete`. It posts nothing. The branch must point at the head in the rule's
+repository, and the base must be an ancestor of the head. Only `pass`
+with matching `headSha` and `baseSha` means the whole range was reviewed with
+no must-fix finding. See the README's Commit reviews section.
+
 `check` explains why a rule did not match and shows waits or supersession.
 Use `--settle-minutes` to delay only commit-triggered reviews; readiness and
 explicit dispatch do not wait. Polling never reviews a draft;

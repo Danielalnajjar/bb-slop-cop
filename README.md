@@ -236,6 +236,7 @@ Two consequences worth knowing:
 | `bb slopcop show [run-id]` | A run and the review body it produced |
 | `bb slopcop verify [run-id]` | Re-check a finished live run against GitHub and complete its merge-box check (not a cancelled one: a verdict would dedupe the PR away from its re-review) |
 | `bb slopcop status` | gh auth, watched repos, poll interval |
+| `bb slopcop commit-review start\|show\|cancel\|list` | Review an exact commit range with no pull request — see [Commit reviews](#commit-reviews) |
 
 Plugin settings: `defaultThreadSection` accepts a BB thread section name or ID.
 SlopCop fails a run with a clear error if that section no longer exists. `botGhPath`
@@ -391,6 +392,53 @@ noninteractive commands; BB's argv transport is subject to OS argument-size
 limits. Credentials never travel to review machines. The BB terminal route is
 general machine command access, not a per-PR authorization boundary.
 
+
+## Commit reviews
+
+A caller that lands commits without a pull request, such as a landing command,
+can ask a rule to review one exact range and read back a verdict. It reuses the
+rule's agent configuration and prompt and posts nothing: no comment, no Check,
+no run row, and no dedupe against the rule's PR reviews.
+
+```sh
+bb slopcop commit-review start <rule> --head <sha> --base <sha> --branch <branch> --json
+bb slopcop commit-review show <id> --wait 120 --json   # repeat until status is not running
+bb slopcop commit-review cancel <id>
+bb slopcop commit-review list [--limit N]
+```
+
+`start` refuses (exit 1, reason on stderr) before any thread starts unless both
+SHAs are full 40-character lowercase SHAs, the rule is enabled with an agent
+configuration, the branch exists in the rule's repository with its tip at
+`--head`, GitHub's comparison shows `--base` is an ancestor of `--head` with
+at least one changed path, and the range changes fewer than 300 paths (GitHub
+lists no more). The branch is how the review worktree fetches the head: BB's
+worktree provider fetches only `origin/<branch>`, not a bare SHA or another
+ref namespace. Only a push with write access can create it, so a commit that
+exists only in a fork cannot be reviewed.
+
+The reviewer gets the rule's prompt verbatim inside a wrapper that pins the
+worktree to `--head`, requires `git diff --name-only --no-renames base head`
+to print exactly the paths GitHub listed, and replaces posting with a result
+contract: a first-line `SlopCop commit verdict: pass|findings`, a
+`## Must-fix findings` section (`None.` for a pass), optional `## Notes`, a
+`## Reviewed files` list, and a final
+`<!-- slopcop-commit:run=<id> head=<sha> base=<sha> verdict=<word> -->`
+marker. Notes never make a verdict `findings`.
+
+`show --json` reports `status`: `running`, `pass`, `findings` or
+`incomplete`. `verdict` is `pass` or `findings` only when the final message
+names this run, head and base, its verdict line, marker and must-fix section
+agree, and its reviewed-file list is exactly the range's changed paths.
+Anything else is `incomplete` with the reason in `detail`: a failed input
+check, a missing or malformed result, a path not listed, a failed, archived or
+deleted thread, a thread that never started, or a cancel. The first terminal
+status wins, so a cancel is never overwritten by a late pass. A caller lands
+only on `status == "pass"` with matching `headSha` and `baseSha`. `provider`
+is the review thread's provider; `model` is the rule's model, or BB's recorded
+fallback model (`modelSource: "fallback"`), and is null when the thread ran on
+another provider. A plugin reload does not lose a running review: on load,
+SlopCop records the verdict of a thread that finished meanwhile.
 
 ## Deterministic check gates
 
