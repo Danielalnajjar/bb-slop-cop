@@ -2644,7 +2644,7 @@ export default async function plugin(bb: BbPluginApi) {
       ...target,
       policy,
       mode,
-      priorReviewId: mode === "full" ? null : prior!.id,
+      priorReviewId: prior?.id ?? null,
       interdiffTree: follow?.kind === "fix" || follow?.kind === "unchanged" ? follow.tree : null,
       scopeNote: follow?.kind === "full" ? `${follow.reason}: ${follow.detail}` : null,
       files: follow?.kind === "fix" ? follow.files : mode === "carried" ? [] : prepared.files,
@@ -2700,7 +2700,7 @@ export default async function plugin(bb: BbPluginApi) {
       // Preparation fetched head into this machine's checkout, so BB creates
       // the worktree from that exact commit rather than a branch that can move.
       const environment = await waitForWork(() => pinnedReviewEnvironment(bb.sdk, request, target.headSha));
-      const prompt = buildCommitPrompt(rule, review, mode === "follow-up" ? prior : null, patch?.name ?? null);
+      const prompt = buildCommitPrompt(rule, review, prior, patch?.name ?? null);
       const thread = await waitForWork(() => bb.sdk.threads.spawn({
         ...spawnExecution(request),
         environment,

@@ -15,6 +15,7 @@ import {
 
 const GIT_TIMEOUT_MS = 45_000;
 const MAX_LIST_BYTES = 16 * 1024 * 1024;
+const TEST_PATH = /(?:^|\/)(?:test|tests|__tests__|e2e)\/|\.(?:test|spec)\.[^/]+$/;
 
 export interface CommitPrepareInput {
   repo: string;
@@ -134,13 +135,13 @@ export async function prepareCommitReview(
       if (tree === await read(["rev-parse", `${head}^{tree}`])) return { kind: "unchanged", tree };
 
       let lines = 0;
-      for (const row of (await read(["diff", "--numstat", ...COMMIT_DIFF_OPTIONS, tree, head, "--"])).split("\n")) {
+      for (const row of (await run(["diff", "--numstat", "-z", ...COMMIT_DIFF_OPTIONS, tree, head, "--"])).stdout.split("\0")) {
         if (row === "") continue;
-        const [added, deleted] = row.split("\t");
+        const [added, deleted, path] = row.split("\t", 3);
         if (added === "-" || deleted === "-") return full("binary_fix", "the fix changes a binary file");
-        lines += Number(added) + Number(deleted);
+        if (!TEST_PATH.test(path!)) lines += Number(added) + Number(deleted);
       }
-      if (lines > input.maxLines) return full("large_fix", `the fix changes ${lines} lines, more than ${input.maxLines}`);
+      if (lines > input.maxLines) return full("large_fix", `the fix changes ${lines} non-test lines, more than ${input.maxLines}`);
       const files = await paths(tree, head);
       if (files.length === 0) return full("git_error", `trees ${tree} and ${head} differ but list no paths`);
       if (files.some(unlistablePath)) return full("unlisted_path", "a path in the fix cannot be listed verbatim");
