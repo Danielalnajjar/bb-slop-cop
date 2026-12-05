@@ -86,9 +86,10 @@ both commits. The review is pinned to the head commit, and SlopCop, not the
 reviewer, lists its paths and produces its patch. One review per rule and
 change key runs at a time; cancel a stuck one before starting another. Use the same `--change-key` for every candidate of one change. Later
 candidates then carry the verdict (pure rebase) or get a follow-up limited to
-the fix when the fix is 200 lines or fewer, instead of a new full review.
-Findings carry stable IDs in `findings` and `openMustFix`. See the README's
-Commit reviews section.
+the fix when the fix is 200 non-test lines or fewer, instead of a new full review.
+A full review of a later candidate still settles earlier findings. Findings
+keep their IDs in `findings` and `openMustFix`. See the README's Commit reviews
+section.
 
 `check` explains why a rule did not match and shows waits or supersession.
 Use `--settle-minutes` to delay only commit-triggered reviews; readiness and

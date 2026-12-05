@@ -210,6 +210,30 @@ describe("prepareCommitReview against an earlier candidate", () => {
     expect(fix).not.toContain("unrelated");
   });
 
+  it("keeps a 50-line code fix with 300 changed test lines incremental", async () => {
+    const { checkout, commit } = repos();
+    const base = commit(null, { "a.txt": "base\n" });
+    const earlier = commit(base, { "a.txt": "candidate\n" });
+    const testFiles = ["src/a.test.ts", "src/a.spec.ts", "pkg/test/a.ts", "pkg/tests/a.ts", "pkg/__tests__/a.ts", "pkg/e2e/a.ts"];
+    const head = commit(earlier, {
+      "src/fix.ts": lines(50),
+      ...Object.fromEntries(testFiles.map(path => [path, lines(50)])),
+    });
+    expect(await prepare(checkout, { head, base, prior: { head: earlier, base } })).toMatchObject({
+      kind: "ready", follow: { kind: "fix", files: [...testFiles, "src/fix.ts"].sort(), lines: 50 },
+    });
+  });
+
+  it("reviews in full when the fix changes more than 200 non-test lines", async () => {
+    const { checkout, commit } = repos();
+    const base = commit(null, { "a.txt": "base\n" });
+    const earlier = commit(base, { "a.txt": "candidate\n" });
+    const head = commit(earlier, { "src/contest/fix.ts": lines(201) });
+    expect(await prepare(checkout, { head, base, prior: { head: earlier, base } })).toMatchObject({
+      kind: "ready", follow: { kind: "full", reason: "large_fix" },
+    });
+  });
+
   it("fetches the earlier candidate from origin", async () => {
     const { checkout, workCommit, publish } = repos();
     const b1 = workCommit(null, { "a.txt": lines(10) });
@@ -224,12 +248,12 @@ describe("prepareCommitReview against an earlier candidate", () => {
 
   it.each([
     ["the fix is larger than the limit", "large_fix", 4],
-    ["the fix changes a binary file", "binary_fix", 200],
+    ["the fix changes a binary test file", "binary_fix", 200],
   ])("reviews in full when %s", async (_name, reason, maxLines) => {
     const { checkout, commit } = repos();
     const b1 = commit(null, { "a.txt": lines(10) });
     const h1 = commit(b1, { "a.txt": lines(10).replace("line 3", "changed 3") });
-    const extra = reason === "binary_fix" ? { "blob.bin": Buffer.from([0, 1, 2, 0, 255]) } : { "big.txt": lines(5) };
+    const extra = reason === "binary_fix" ? { "tests/blob.bin": Buffer.from([0, 1, 2, 0, 255]) } : { "big.txt": lines(5) };
     const h2 = commit(b1, { "a.txt": lines(10).replace("line 3", "changed 3"), ...extra });
     expect(await prepare(checkout, { head: h2, base: b1, prior: { head: h1, base: b1 } }, maxLines)).toMatchObject({
       kind: "ready", follow: { kind: "full", reason },

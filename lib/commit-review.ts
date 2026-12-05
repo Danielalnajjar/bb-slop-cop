@@ -239,10 +239,9 @@ export async function verifyCommitBranch(
 type MarkerTarget = Pick<CommitReview, "id" | "headSha" | "baseSha" | "priorReviewId" | "interdiffTree">;
 
 export function commitMarker(review: MarkerTarget, verdict: string): string {
-  const follow = !review.priorReviewId || !review.interdiffTree
-    ? ""
-    : ` prior=${review.priorReviewId} tree=${review.interdiffTree}`;
-  return `<!-- slopcop-commit:run=${review.id} head=${review.headSha} base=${review.baseSha}${follow} verdict=${verdict} -->`;
+  const prior = review.priorReviewId === null ? "" : ` prior=${review.priorReviewId}`;
+  const tree = review.interdiffTree === null ? "" : ` tree=${review.interdiffTree}`;
+  return `<!-- slopcop-commit:run=${review.id} head=${review.headSha} base=${review.baseSha}${prior}${tree} verdict=${verdict} -->`;
 }
 
 export const VERDICT_LINE_PREFIX = "SlopCop commit verdict:";
@@ -259,8 +258,8 @@ function formatPriorFinding(finding: CommitFinding): string {
 }
 
 /**
- * The wrapper around the rule's prompt. `prior` is the verdict a follow-up
- * settles; a full review has none.
+ * The wrapper around the rule's prompt. Later candidates settle earlier
+ * findings whether the review covers only the fix or the full range.
  */
 export function buildCommitPrompt(
   rule: Rule,
@@ -272,8 +271,9 @@ export function buildCommitPrompt(
   const followUp = review.mode === "follow-up" && prior !== null && review.interdiffTree !== null;
   const from = followUp ? review.interdiffTree! : base;
   const nameOnly = `git -c core.quotePath=false diff --name-only ${COMMIT_DIFF} ${from} ${head}`;
-  const earlier = followUp ? openMustFix(prior) : [];
-  const exampleVerdict = followUp && earlier.length > 0 ? "findings" : "pass";
+  const hasPrior = prior !== null;
+  const earlier = hasPrior ? openMustFix(prior) : [];
+  const exampleVerdict = earlier.length > 0 ? "findings" : "pass";
 
   const range = followUp
     ? `## THE FOLLOW-UP
@@ -291,9 +291,8 @@ Do not re-audit the earlier change.`
     : `## THE COMMIT RANGE
 
 - Changed paths: ${review.files.length}
-
-This is a first review: the previous verified head is none and the review scope
-is full.`;
+- Previous verified head: ${prior?.headSha ?? "none"}
+- Review scope: full`;
 
   const what = followUp ? "fix" : "range";
   const delivery = patchName !== null
@@ -318,7 +317,7 @@ ${delivery}
 
 Read full files at ${head} where you need context.`;
 
-  const earlierSection = followUp
+  const earlierSection = hasPrior
     ? `
 
 ## EARLIER MUST-FIX FINDINGS
@@ -326,17 +325,17 @@ Read full files at ${head} where you need context.`;
 ${earlier.length === 0 ? "None." : earlier.map(formatPriorFinding).join("\n")}`
     : "";
 
-  const earlierRule = followUp
+  const earlierRule = hasPrior
     ? `- Under \`${EARLIER_FINDINGS_HEADING}\`, list every earlier must-fix finding above,
   once each, as \`- <id> — resolved — <what fixed it>\` or \`- <id> — open — <why>\`.
   A finding is resolved only if the code at ${head} no longer has the problem.
   With no earlier findings, write only \`None.\`
-- Under \`${MUST_FIX_HEADING}\`, list only new must-fix problems the fix introduces.
+- Under \`${MUST_FIX_HEADING}\`, list only additional must-fix problems ${followUp ? "introduced by the fix" : "in the full range"}.
 `
     : `- Under \`${MUST_FIX_HEADING}\`, list each must-fix finding.
 `;
 
-  const exampleEarlier = followUp
+  const exampleEarlier = hasPrior
     ? `
     ${EARLIER_FINDINGS_HEADING}
 
@@ -413,7 +412,7 @@ ${exampleEarlier}
 
 Rules for that message:
 
-- The verdict is \`findings\` when ${followUp ? "any earlier finding is still open or the fix adds" : "there is"} at least one
+- The verdict is \`findings\` when ${hasPrior ? "an earlier finding is still open or the review finds" : "there is"} at least one
   finding that meets the rule's must-fix bar, and \`pass\` otherwise. Use the same
   word on the verdict line and in the final marker; every other marker field
   stays exactly as shown.
@@ -506,7 +505,7 @@ function toFinding(text: string, id: string, severity: CommitFinding["severity"]
 
 /**
  * Reads the reviewer's final message. Only a message that names this run, its
- * head and base (and, for a follow-up, its prior review and replay tree),
+ * head and base (and its prior review and replay tree, when present),
  * carries one consistent verdict, settles every earlier must-fix finding, and
  * lists exactly the reviewed paths yields `pass` or `findings`; everything else
  * is `incomplete`.
@@ -527,7 +526,7 @@ export function parseCommitVerdict(
     detail: `unreadable verdict: ${detail}`,
     body: message,
   });
-  const followUp = review.priorReviewId !== null;
+  const hasPrior = review.priorReviewId !== null;
 
   const lines = message.split(/\r?\n/);
   const mentions = message.split("slopcop-commit:").length - 1;
@@ -545,8 +544,8 @@ export function parseCommitVerdict(
     ["run", review.id],
     ["head", review.headSha],
     ["base", review.baseSha],
-    ["prior", followUp ? review.priorReviewId : null],
-    ["tree", followUp ? review.interdiffTree : null],
+    ["prior", review.priorReviewId],
+    ["tree", review.interdiffTree],
   ];
   for (const [key, value] of expected) {
     if ((fields.get(key) ?? null) !== value) return incomplete(`the marker names ${key} ${fields.get(key) ?? "none"}`);
@@ -561,7 +560,7 @@ export function parseCommitVerdict(
   if (stated !== verdict) return incomplete(`the verdict line says '${stated}' but the marker says '${verdict}'`);
 
   const all = sections(lines.slice(1, -1), [
-    ...(followUp ? [EARLIER_FINDINGS_HEADING] : []),
+    ...(hasPrior ? [EARLIER_FINDINGS_HEADING] : []),
     MUST_FIX_HEADING,
     NOTES_HEADING,
     REVIEWED_FILES_HEADING,
@@ -569,7 +568,7 @@ export function parseCommitVerdict(
   if (typeof all === "string") return incomplete(all);
   const findings: CommitFinding[] = [];
 
-  if (followUp) {
+  if (hasPrior) {
     const section = onlySection(all, EARLIER_FINDINGS_HEADING);
     if (typeof section === "string") return incomplete(`the earlier-findings section is ${section}`);
     const bullets = readBullets(section);

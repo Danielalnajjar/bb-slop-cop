@@ -457,12 +457,16 @@ are excluded.
 |---|---|---|
 | No earlier verdict for the key | `full` | Full review of `base..head` |
 | The fix is empty: the same change on a later base | `carried` | No thread. The earlier verdict, its open must-fix findings and its body are recorded on this head and base, with `scopeNote` naming the review it was carried from. |
-| The fix changes 200 lines or fewer (added plus deleted, no binary files) | `follow-up` | The reviewer marks every earlier open must-fix finding `resolved` or `open` and checks only the fix, at the rule's follow-up bar. |
-| A larger or binary fix, a replay conflict, an earlier base that is not an ancestor of the new base, an earlier candidate `origin` no longer has, or a fix path that cannot be listed | `full` | Full review, with the reason in `scopeNote` |
+| The fix changes 200 non-test lines or fewer (added plus deleted, no binary files) | `follow-up` | The reviewer marks every earlier open must-fix finding `resolved` or `open` and checks only the fix, at the rule's follow-up bar. |
+| A larger or binary fix, a replay conflict, an earlier base that is not an ancestor of the new base, an earlier candidate `origin` no longer has, or a fix path that cannot be listed | `full` | Full review of `base..head`, with the reason in `scopeNote`. The reviewer still settles earlier open must-fix findings. |
 
-A follow-up's marker names its prior review and the replay tree, and the
-reviewer must reproduce that tree, so the verdict cannot be applied to other
-code. Changes that interact between the earlier change and new base commits
+The cutoff excludes files named `*.test.*` or `*.spec.*`, and files under
+`test/`, `tests/`, `__tests__/`, or `e2e/` at any depth. Those files still
+belong to the review and its patch.
+
+When a review has an earlier verdict, its marker names the prior review.
+An incremental follow-up also names the replay tree, which the reviewer must
+reproduce. Changes that interact between the earlier change and new base commits
 are not reviewed again; SlopCop's incremental PR reviews have the same limit.
 
 ### Result
@@ -474,12 +478,12 @@ requires the worktree to be at `--head` and clean, requires
 final message must be, in order and with nothing else:
 
 - a first line `SlopCop commit verdict: pass|findings`;
-- for a follow-up, `## Earlier findings`;
+- when there is a prior review, `## Earlier findings`;
 - `## Must-fix findings` (bullets, or only `None.`);
 - optional `## Notes` (bullets, or only `None.`);
 - `## Reviewed files`;
 - a last line that is exactly
-  `<!-- slopcop-commit:run=… head=… base=… [prior=… tree=…] verdict=… -->`.
+  `<!-- slopcop-commit:run=… head=… base=… [prior=…] [tree=…] verdict=… -->`.
 
 Any other heading outside a code fence, text between the verdict line and the
 first section, an unclosed fence, a repeated or unknown marker field, or text

@@ -40,7 +40,7 @@ function verdict(
   id: string,
   word: "pass" | "findings",
   files = FILES,
-  follow?: { prior: string; earlier: string[] },
+  follow?: { prior: string; earlier: string[]; fullRange?: boolean },
 ): string {
   return [
     `SlopCop commit verdict: ${word}`,
@@ -56,7 +56,7 @@ function verdict(
     "",
     commitMarker({
       id, headSha: HEAD, baseSha: BASE,
-      priorReviewId: follow?.prior ?? null, interdiffTree: follow === undefined ? null : TREE,
+      priorReviewId: follow?.prior ?? null, interdiffTree: follow === undefined || follow.fullRange ? null : TREE,
     }, word),
   ].join("\n");
 }
@@ -641,14 +641,27 @@ describe("later candidates for the same change", () => {
   });
 
   it.each([
-    [{ kind: "full", reason: "large_fix", detail: "the fix changes 450 lines, more than 200" }, "large_fix: the fix changes 450 lines, more than 200"],
+    [{ kind: "full", reason: "large_fix", detail: "the fix changes 450 non-test lines, more than 200" }, "large_fix: the fix changes 450 non-test lines, more than 200"],
     [{ kind: "full", reason: "base_conflict", detail: "conflicts" }, "base_conflict: conflicts"],
   ])("reviews in full when the comparison says so (%#)", async (follow, note) => {
     const t = await setup({ prepare: preparing(follow) });
     try {
-      await firstFindings(t);
-      expect(await t.start()).toMatchObject({ mode: "full", priorReviewId: null, scopeNote: note, filesChanged: 2, diffDelivery: "attached" });
-      expect(t.promptOf(1)).not.toContain("Previous verified head");
+      const priorId = await firstFindings(t);
+      const full = await t.start();
+      expect(full).toMatchObject({ mode: "full", priorReviewId: priorId, scopeNote: note, filesChanged: 2, diffDelivery: "attached" });
+      const prompt = t.promptOf(1);
+      expect(prompt).toContain(`Previous verified head: ${HEAD}`);
+      expect(prompt).toContain(`- ${priorId}.F1 — `);
+      expect(prompt).not.toContain("merge-tree --write-tree");
+
+      const marker = `<!-- slopcop-commit:run=${full.id} head=${HEAD} base=${BASE} prior=${priorId} verdict=findings -->`;
+      expect(prompt).toContain(marker);
+      await t.idle(verdict(full.id, "findings", FILES, {
+        prior: priorId, earlier: [`- ${priorId}.F1 — open — still twice`], fullRange: true,
+      }));
+      expect(await t.show(full.id)).toMatchObject({
+        mode: "full", status: "findings", priorReviewId: priorId, openMustFix: [`${priorId}.F1`],
+      });
     } finally {
       await t.stop();
     }
