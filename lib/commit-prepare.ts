@@ -16,6 +16,9 @@ import {
 const GIT_TIMEOUT_MS = 45_000;
 const MAX_LIST_BYTES = 16 * 1024 * 1024;
 const TEST_PATH = /(?:^|\/)(?:test|tests|__tests__|e2e)\/|\.(?:test|spec)\.[^/]+$/;
+const LEGACY_FOLLOW_UP_MAX_LINES = 200;
+const DEFAULT_FOLLOW_UP_MAX_FILE_RATIO = 0.4;
+const PATHSPEC_CHUNK_SIZE = 200;
 
 export interface CommitPrepareInput {
   repo: string;
@@ -24,6 +27,7 @@ export interface CommitPrepareInput {
   base: string;
   prior: { head: string; base: string } | null;
   maxLines: number;
+  maxFileRatio?: number;
 }
 
 class GitExit extends Error {
@@ -47,9 +51,10 @@ export async function prepareCommitReview(
 ): Promise<CommitPreparation> {
   const { sourcePath, head, base } = input;
   /** Exit 1 is an answer for `merge-base --is-ancestor` and a conflict for `merge-tree`. */
-  const runRaw = (args: string[], options: { allowExit1?: boolean; maxBuffer?: number } = {}) =>
+  const runRaw = (args: string[], options: { allowExit1?: boolean; maxBuffer?: number; literalPathspecs?: boolean } = {}) =>
     new Promise<{ stdout: Buffer; exit1: boolean }>((resolve, reject) => {
-      execFile("git", [...REVIEW_GIT_OPTIONS, "-C", sourcePath, ...args], {
+      const prefix = options.literalPathspecs === true ? [...REVIEW_GIT_OPTIONS, "--literal-pathspecs"] : REVIEW_GIT_OPTIONS;
+      execFile("git", [...prefix, "-C", sourcePath, ...args], {
         encoding: "buffer", timeout: GIT_TIMEOUT_MS, maxBuffer: options.maxBuffer ?? MAX_LIST_BYTES, signal,
         env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
       }, (error, stdout, stderr) => {
@@ -60,7 +65,7 @@ export async function prepareCommitReview(
         } else resolve({ stdout, exit1: error?.code === 1 });
       });
     });
-  const run = async (args: string[], options: { allowExit1?: boolean } = {}) => {
+  const run = async (args: string[], options: { allowExit1?: boolean; literalPathspecs?: boolean } = {}) => {
     const { stdout, exit1 } = await runRaw(args, options);
     return { stdout: stdout.toString("utf8"), exit1 };
   };
@@ -75,17 +80,84 @@ export async function prepareCommitReview(
   };
   const paths = async (from: string, to: string) =>
     (await run(["diff", "--name-only", ...COMMIT_DIFF_OPTIONS, "-z", from, to, "--"])).stdout.split("\0").filter(path => path !== "").sort();
+  /** Raw changed entries between two tree-ishes, keyed by path; throws on unexpected rename/copy output. */
+  const rawDiffEntries = async (from: string, to: string): Promise<Map<string, string>> => {
+    const stdout = (await run(["diff-tree", "-r", "--raw", "-z", ...COMMIT_DIFF_OPTIONS, from, to, "--"])).stdout;
+    const parts = stdout.split("\0");
+    const entries = new Map<string, string>();
+    for (let i = 0; i < parts.length; i += 2) {
+      const meta = parts[i] ?? "";
+      if (meta === "") break;
+      const path = parts[i + 1];
+      if (!meta.startsWith(":") || path === undefined || path === "") {
+        throw new Error(`unexpected diff-tree output: ${meta}`);
+      }
+      const status = meta.split(" ").pop() ?? "";
+      if (status.startsWith("R") || status.startsWith("C")) {
+        throw new Error(`unexpected rename/copy status ${status} in raw diff`);
+      }
+      entries.set(path, status);
+    }
+    return entries;
+  };
+  /** Counts non-test added/deleted lines for `from..to` (optionally scoped to `filterPaths`). Returns `"binary"` on any binary file. */
+  const countLines = async (from: string, to: string, filterPaths?: string[]): Promise<number | "binary"> => {
+    if (filterPaths !== undefined && filterPaths.length === 0) return 0;
+    let total = 0;
+    const batches = filterPaths === undefined
+      ? [undefined]
+      : Array.from({ length: Math.ceil(filterPaths.length / PATHSPEC_CHUNK_SIZE) }, (_, idx) =>
+          filterPaths.slice(idx * PATHSPEC_CHUNK_SIZE, (idx + 1) * PATHSPEC_CHUNK_SIZE));
+    for (const batch of batches) {
+      const args = ["diff", "--numstat", "-z", ...COMMIT_DIFF_OPTIONS, from, to, "--", ...(batch ?? [])];
+      const { stdout } = await run(args, { literalPathspecs: batch !== undefined });
+      for (const row of stdout.split("\0")) {
+        if (row === "") continue;
+        const [added, deleted, path] = row.split("\t", 3);
+        if (added === "-" || deleted === "-") return "binary";
+        if (!TEST_PATH.test(path!)) total += Number(added) + Number(deleted);
+      }
+    }
+    return total;
+  };
+  /** The raw patch buffer for `from..to` (optionally scoped to `filterPaths`), or null when larger than `maxBytes`. */
+  const patchBuffer = async (from: string, to: string, filterPaths?: string[], maxBytes = MAX_ATTACHED_PATCH_BYTES): Promise<Buffer | null> => {
+    if (filterPaths !== undefined && filterPaths.length === 0) return Buffer.alloc(0);
+    const batches = filterPaths === undefined
+      ? [undefined]
+      : Array.from({ length: Math.ceil(filterPaths.length / PATHSPEC_CHUNK_SIZE) }, (_, idx) =>
+          filterPaths.slice(idx * PATHSPEC_CHUNK_SIZE, (idx + 1) * PATHSPEC_CHUNK_SIZE));
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    for (const batch of batches) {
+      const remaining = maxBytes - totalBytes;
+      if (remaining < 0) return null;
+      try {
+        const { stdout } = await runRaw(
+          ["diff", "--binary", "--no-color", ...COMMIT_DIFF_OPTIONS, from, to, "--", ...(batch ?? [])],
+          { maxBuffer: remaining + 1, literalPathspecs: batch !== undefined },
+        );
+        totalBytes += stdout.length;
+        if (totalBytes > maxBytes) return null;
+        chunks.push(stdout);
+      } catch (error) {
+        if ((error as { oversize?: boolean }).oversize === true) return null;
+        throw error;
+      }
+    }
+    return Buffer.concat(chunks);
+  };
   /** The patch to attach, or null when it is larger than an attachment. */
   const patch = async (from: string, to: string) => {
-    try {
-      const { stdout } = await runRaw(["diff", "--binary", "--no-color", ...COMMIT_DIFF_OPTIONS, from, to, "--"], { maxBuffer: MAX_ATTACHED_PATCH_BYTES });
-      return stdout.toString("base64");
-    } catch (error) {
-      if ((error as { oversize?: boolean }).oversize === true) return null;
-      throw error;
-    }
+    const buf = await patchBuffer(from, to);
+    return buf === null ? null : buf.toString("base64");
   };
+  const exceedsFileRatio = (scopedCount: number, branchCount: number, maxRatio: number): boolean =>
+    branchCount > 0 && scopedCount * 1_000_000 > branchCount * Math.round(maxRatio * 1_000_000);
   const refused = (detail: string): CommitPreparation => ({ kind: "refused", detail });
+
+  let branchFilesCount = 0;
+  const maxFileRatio = input.maxFileRatio ?? DEFAULT_FOLLOW_UP_MAX_FILE_RATIO;
 
   try {
     const remote = await read(["remote", "get-url", "origin"]);
@@ -103,6 +175,7 @@ export async function prepareCommitReview(
     if (!await isAncestor(base, head)) return refused(`base ${base} is not an ancestor of head ${head}`);
     const files = await paths(base, head);
     if (files.length === 0) return refused(`head ${head} changes no files relative to base ${base}`);
+    branchFilesCount = files.length;
     const unlisted = files.filter(unlistablePath);
     if (unlisted.length > 0) {
       return refused(`${unlisted.length} changed path(s) contain characters a reviewer cannot list verbatim`);
@@ -128,23 +201,101 @@ export async function prepareCommitReview(
       if (!await isAncestor(prior.base, base)) {
         return full("history_changed", `the earlier base ${prior.base} is not an ancestor of base ${base}`);
       }
-      const merged = await run(["merge-tree", "--write-tree", "--no-messages", "--merge-base", prior.base, base, prior.head],
-        { allowExit1: true });
-      if (merged.exit1) return full("base_conflict", `the earlier change conflicts with base ${base}`);
-      const tree = reviewSha.parse(merged.stdout.split("\n", 1)[0]?.trim());
+      const merged = await run(
+        ["merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", "--merge-base", prior.base, base, prior.head],
+        { allowExit1: true },
+      );
+      const mergedParts = merged.stdout.split("\0");
+      const tree = reviewSha.parse((mergedParts[0] ?? "").trim());
+
+      if (merged.exit1) {
+        const conflicted = new Set<string>();
+        for (let i = 1; i < mergedParts.length; i++) {
+          const entry = mergedParts[i]!;
+          if (entry === "") break;
+          conflicted.add(entry);
+        }
+        if (conflicted.size === 0) {
+          return full("base_conflict", `the earlier change conflicts with base ${base} without listed conflict paths`);
+        }
+        const [priorRaw, currRaw, treeDiffPaths] = await Promise.all([
+          rawDiffEntries(prior.base, prior.head),
+          rawDiffEntries(base, head),
+          paths(tree, head),
+        ]);
+        const scopedSet = new Set<string>([...conflicted, ...treeDiffPaths]);
+        for (const path of scopedSet) {
+          if (!priorRaw.has(path) && !currRaw.has(path)) {
+            return full("base_conflict", `base conflict touches path '${path}' outside branch diffs`);
+          }
+        }
+        const conflictedFiles = [...conflicted].sort();
+        const revertedConflictedFiles = conflictedFiles.filter(path => !currRaw.has(path));
+        const conflictedInBranch = conflictedFiles.filter(path => currRaw.has(path));
+        const nonConflicted = treeDiffPaths.filter(path => !conflicted.has(path));
+        const scopedFiles = [...scopedSet].sort();
+        if (scopedFiles.length === 0) {
+          return full("base_conflict", `the earlier change conflicts with base ${base} with no scoped paths`);
+        }
+        if (scopedFiles.some(unlistablePath)) {
+          return full("unlisted_path", "a path in the conflict-scoped fix cannot be listed verbatim");
+        }
+        if (exceedsFileRatio(scopedFiles.length, branchFilesCount, maxFileRatio)) {
+          const pct = ((scopedFiles.length / branchFilesCount) * 100).toFixed(1);
+          const maxPct = Math.round(maxFileRatio * 100);
+          return full(
+            "base_conflict",
+            `conflict-scoped fix touches ${scopedFiles.length} of ${branchFilesCount} branch files (${pct}%, max ${maxPct}%)`,
+          );
+        }
+        const [conflictLines, fixLines, revertedLines] = await Promise.all([
+          countLines(base, head, conflictedInBranch),
+          countLines(tree, head, nonConflicted),
+          revertedConflictedFiles.length === 0 ? 0 : countLines(prior.base, prior.head, revertedConflictedFiles),
+        ]);
+        if (conflictLines === "binary" || fixLines === "binary" || revertedLines === "binary") {
+          return full("binary_fix", "the conflict-scoped fix changes a binary file");
+        }
+        const lines = conflictLines + fixLines + revertedLines;
+        if (lines > input.maxLines) {
+          return full("large_fix", `the conflict-scoped fix changes ${lines} non-test lines, more than ${input.maxLines}`);
+        }
+        const conflictPatch = await patchBuffer(base, head, conflictedInBranch);
+        let patchBase64: string | null = null;
+        if (conflictPatch !== null) {
+          const fixPatch = await patchBuffer(tree, head, nonConflicted, MAX_ATTACHED_PATCH_BYTES - conflictPatch.length);
+          if (fixPatch !== null) {
+            const combined = Buffer.concat([conflictPatch, fixPatch]);
+            if (combined.length > 0) patchBase64 = combined.toString("base64");
+          }
+        }
+        return {
+          kind: "fix",
+          tree,
+          files: scopedFiles,
+          conflictedFiles,
+          ...(revertedConflictedFiles.length === 0 ? {} : { revertedConflictedFiles }),
+          lines,
+          patchBase64,
+        };
+      }
+
       if (tree === await read(["rev-parse", `${head}^{tree}`])) return { kind: "unchanged", tree };
 
-      let lines = 0;
-      for (const row of (await run(["diff", "--numstat", "-z", ...COMMIT_DIFF_OPTIONS, tree, head, "--"])).stdout.split("\0")) {
-        if (row === "") continue;
-        const [added, deleted, path] = row.split("\t", 3);
-        if (added === "-" || deleted === "-") return full("binary_fix", "the fix changes a binary file");
-        if (!TEST_PATH.test(path!)) lines += Number(added) + Number(deleted);
-      }
+      const lines = await countLines(tree, head);
+      if (lines === "binary") return full("binary_fix", "the fix changes a binary file");
       if (lines > input.maxLines) return full("large_fix", `the fix changes ${lines} non-test lines, more than ${input.maxLines}`);
       const files = await paths(tree, head);
       if (files.length === 0) return full("git_error", `trees ${tree} and ${head} differ but list no paths`);
       if (files.some(unlistablePath)) return full("unlisted_path", "a path in the fix cannot be listed verbatim");
+      if (lines > LEGACY_FOLLOW_UP_MAX_LINES && exceedsFileRatio(files.length, branchFilesCount, maxFileRatio)) {
+        const pct = ((files.length / branchFilesCount) * 100).toFixed(1);
+        const maxPct = Math.round(maxFileRatio * 100);
+        return full(
+          "large_fix",
+          `the fix changes ${lines} non-test lines across ${files.length} of ${branchFilesCount} branch files (${pct}%, max ${maxPct}%)`,
+        );
+      }
       return { kind: "fix", tree, files, lines, patchBase64: await patch(tree, head) };
     } catch (error) {
       signal.throwIfAborted();

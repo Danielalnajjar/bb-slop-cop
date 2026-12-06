@@ -85,8 +85,8 @@ and the rule's machine must have a checkout of the repository that can fetch
 both commits. The review is pinned to the head commit, and SlopCop, not the
 reviewer, lists its paths and produces its patch. One review per rule and
 change key runs at a time; cancel a stuck one before starting another. Use the same `--change-key` for every candidate of one change. Later
-candidates then carry the verdict (pure rebase) or get a follow-up limited to
-the fix when the fix is 200 non-test lines or fewer, instead of a new full review.
+candidates then carry the verdict (pure rebase or exact `(rule, policy, base, head)` match across change keys), get a follow-up limited to
+the fix (up to 600 non-test lines and ≤40% of branch files, or ≤200 non-test lines; base conflicts scope to conflicted plus newly modified files within those caps), or fall back to a full review.
 A full review of a later candidate still settles earlier findings. Findings
 keep their IDs in `findings` and `openMustFix`. See the README's Commit reviews
 section.

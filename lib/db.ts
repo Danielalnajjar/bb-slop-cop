@@ -190,6 +190,11 @@ export const MIGRATIONS: string[] = [
    )`,
   `CREATE INDEX IF NOT EXISTS idx_commit_reviews_thread ON commit_reviews(thread_id)`,
   `CREATE INDEX IF NOT EXISTS idx_commit_reviews_change ON commit_reviews(rule_id, change_key, policy, started_at DESC)`,
+  `ALTER TABLE commit_reviews ADD COLUMN repair_attempted INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE commit_reviews ADD COLUMN repair_min_verdict TEXT`,
+  `ALTER TABLE commit_reviews ADD COLUMN repair_requested_at INTEGER`,
+  `ALTER TABLE commit_reviews ADD COLUMN repair_source_hash TEXT`,
+  `CREATE INDEX IF NOT EXISTS idx_commit_reviews_exact ON commit_reviews(rule_id, repo, policy, base_sha, head_sha, started_at DESC)`,
 ];
 
 type Row = Record<string, unknown>;

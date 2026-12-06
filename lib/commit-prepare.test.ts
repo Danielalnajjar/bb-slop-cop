@@ -78,9 +78,16 @@ function prepare(
   sourcePath: string,
   target: { head: string; base: string; prior?: { head: string; base: string } },
   maxLines = 200,
+  maxFileRatio?: number,
 ) {
   const input: CommitPrepareInput = {
-    repo: "Acme/Widgets", sourcePath, head: target.head, base: target.base, prior: target.prior ?? null, maxLines,
+    repo: "Acme/Widgets",
+    sourcePath,
+    head: target.head,
+    base: target.base,
+    prior: target.prior ?? null,
+    maxLines,
+    ...(maxFileRatio === undefined ? {} : { maxFileRatio }),
   };
   return prepareCommitReview(input, new AbortController().signal);
 }
@@ -314,6 +321,118 @@ describe("prepareCommitReview against an earlier candidate", () => {
     const h2 = commit(b1, { "a.txt": "b\n" });
     expect(await prepare(checkout, { head: h2, base: b1, prior: { head: h1, base: b1 } })).toMatchObject({
       kind: "ready", files: ["a.txt"], follow: { kind: "full", reason: "unlisted_path" },
+    });
+  });
+
+  it("scopes base conflicts to conflicted plus newly modified paths within caps", async () => {
+    const { checkout, commit } = repos();
+    const b1 = commit(null, {
+      "a.txt": lines(10),
+      "b1.ts": "b1\n", "b2.ts": "b2\n", "b3.ts": "b3\n", "b4.ts": "b4\n",
+      "routes/[id].tsx": "old\n",
+    });
+    const h1 = commit(b1, {
+      "a.txt": lines(10).replace("line 3", "mine 3"),
+      "b1.ts": "pr-b1\n", "b2.ts": "pr-b2\n", "b3.ts": "pr-b3\n", "b4.ts": "pr-b4\n",
+    });
+    const b2 = commit(b1, { "a.txt": lines(10).replace("line 3", "theirs 3"), "master.ts": "unrelated\n" });
+    const h2 = commit(b2, {
+      "a.txt": lines(10).replace("line 3", "merged 3"),
+      "b1.ts": "pr-b1\n", "b2.ts": "pr-b2\n", "b3.ts": "pr-b3\n", "b4.ts": "pr-b4\n",
+      "routes/[id].tsx": "new\n",
+    });
+    const result = await prepare(checkout, { head: h2, base: b2, prior: { head: h1, base: b1 } }, 600, 0.4);
+    expect(result).toMatchObject({
+      kind: "ready",
+      follow: {
+        kind: "fix",
+        files: ["a.txt", "routes/[id].tsx"],
+        conflictedFiles: ["a.txt"],
+        lines: 4,
+      },
+    });
+    const patch = decode((result as { follow: { patchBase64: string } }).follow.patchBase64);
+    expect(patch).toContain("+merged 3");
+    expect(patch).toContain("routes/[id].tsx");
+    expect(patch).not.toContain("pr-b1");
+    expect(patch).not.toContain("<<<<<<<");
+    expect(patch).not.toContain("master.ts");
+  });
+
+  it("keeps conflicted files reverted to base in scoped files and marks revertedConflictedFiles", async () => {
+    const { checkout, commit } = repos();
+    const b1 = commit(null, { "a.txt": lines(6), "b1.ts": "1\n", "b2.ts": "2\n", "b3.ts": "3\n", "b4.ts": "4\n" });
+    const h1 = commit(b1, { "a.txt": lines(6).replace("line 2", "mine"), "b1.ts": "x1\n", "b2.ts": "x2\n", "b3.ts": "x3\n", "b4.ts": "x4\n" });
+    const b2 = commit(b1, { "a.txt": lines(6).replace("line 2", "theirs") });
+    // Keep branch b1..b4 changes, revert a.txt to b2 verbatim.
+    const h2 = commit(b2, { "b1.ts": "x1\n", "b2.ts": "x2\n", "b3.ts": "x3\n", "b4.ts": "x4\n" });
+    expect(await prepare(checkout, { head: h2, base: b2, prior: { head: h1, base: b1 } }, 600, 0.4)).toMatchObject({
+      kind: "ready",
+      follow: {
+        kind: "fix",
+        files: ["a.txt"],
+        conflictedFiles: ["a.txt"],
+        revertedConflictedFiles: ["a.txt"],
+        lines: 2,
+        patchBase64: null,
+      },
+    });
+    // Massive (>maxLines) reverted conflict must fall back to full rather than bypassing the cap.
+    const big1 = commit(b1, { "a.txt": lines(650, "big"), "b1.ts": "x1\n", "b2.ts": "x2\n", "b3.ts": "x3\n", "b4.ts": "x4\n" });
+    expect(await prepare(checkout, { head: h2, base: b2, prior: { head: big1, base: b1 } }, 600, 0.4)).toMatchObject({
+      kind: "ready",
+      follow: { kind: "full", reason: "large_fix" },
+    });
+  });
+
+  it("falls back to full when a base conflict touches more than 40% of branch files or hits a dir/file conflict", async () => {
+    const { checkout, git, commit } = repos();
+    const b1 = commit(null, { "a.txt": lines(5), "b.txt": lines(5), "c.txt": "c\n", "d.txt": "d\n" });
+    const h1 = commit(b1, { "a.txt": lines(5).replace("line 1", "m1"), "b.txt": lines(5).replace("line 1", "m2"), "c.txt": "c1\n", "d.txt": "d1\n" });
+    const b2 = commit(b1, { "a.txt": lines(5).replace("line 1", "t1"), "b.txt": lines(5).replace("line 1", "t2") });
+    const h2 = commit(b2, { "a.txt": lines(5).replace("line 1", "r1"), "b.txt": lines(5).replace("line 1", "r2"), "c.txt": "c1\n", "d.txt": "d1\n" });
+    // 2 of 4 branch files = 50% > 40%
+    expect(await prepare(checkout, { head: h2, base: b2, prior: { head: h1, base: b1 } }, 600, 0.4)).toMatchObject({
+      kind: "ready", follow: { kind: "full", reason: "base_conflict" },
+    });
+
+    // Directory/file conflict where base adds a file at the same path prior created a directory -> outside branch diff (~oid)
+    const d1 = commit(null, { "x.ts": "1\n", "p1.ts": "1\n", "p2.ts": "2\n", "p3.ts": "3\n", "p4.ts": "4\n" });
+    const dh1 = commit(d1, { "slot/leaf.ts": "dir\n", "p1.ts": "a\n", "p2.ts": "b\n", "p3.ts": "c\n", "p4.ts": "d\n" });
+    const db2 = commit(d1, { "slot": "file\n" });
+    git("checkout", "-q", "--detach", db2);
+    git("rm", "-qf", "slot");
+    const dh2 = commit(null, { "slot/leaf.ts": "resolved\n", "p1.ts": "a\n", "p2.ts": "b\n", "p3.ts": "c\n", "p4.ts": "d\n" });
+    expect(await prepare(checkout, { head: dh2, base: db2, prior: { head: dh1, base: d1 } }, 600, 0.4)).toMatchObject({
+      kind: "ready", follow: { kind: "full", reason: "base_conflict" },
+    });
+  });
+
+  it("enforces 600 non-test lines and 40% file ratio cleanly", async () => {
+    const { checkout, commit } = repos();
+    const baseFiles = Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`src/f${i}.ts`, "base\n"]));
+    const b1 = commit(null, baseFiles);
+    const prFiles = Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`src/f${i}.ts`, "pr\n"]));
+    const h1 = commit(b1, prFiles);
+
+    // 250 lines across 6 of 15 branch files = 40.0% -> allowed follow-up
+    const sixUpdates = Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`src/f${i}.ts`, lines(42)]));
+    const hExact40 = commit(h1, sixUpdates);
+    expect(await prepare(checkout, { head: hExact40, base: b1, prior: { head: h1, base: b1 } }, 600, 0.4)).toMatchObject({
+      kind: "ready", follow: { kind: "fix" },
+    });
+
+    // >40% boundary (7 of 15 = 46.7%) formats ratio with one decimal place -> full (large_fix)
+    const sevenUpdates = Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`src/f${i}.ts`, lines(36)]));
+    const hOverRatio = commit(h1, sevenUpdates);
+    expect(await prepare(checkout, { head: hOverRatio, base: b1, prior: { head: h1, base: b1 } }, 600, 0.4)).toMatchObject({
+      kind: "ready", follow: { kind: "full", reason: "large_fix", detail: expect.stringContaining("46.7%, max 40%") },
+    });
+
+    // >600 lines across 2 of 15 branch files (13.3%) -> full (large_fix)
+    const hOverLines = commit(h1, { "src/f0.ts": lines(305), "src/f1.ts": lines(305) });
+    expect(await prepare(checkout, { head: hOverLines, base: b1, prior: { head: h1, base: b1 } }, 600, 0.4)).toMatchObject({
+      kind: "ready", follow: { kind: "full", reason: "large_fix" },
     });
   });
 });
