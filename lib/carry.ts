@@ -1,4 +1,4 @@
-// Off-diff findings carried from one review of a PR to the next.
+// Open findings carried from one review of a PR to the next.
 //
 // An off-diff finding lives only in a summary comment, and Placecard's merge
 // gate reads only the latest head's summary. Without carrying, a clean
@@ -7,10 +7,12 @@
 // them from this rule's earlier summaries, the reviewer re-checks each one,
 // and the finalizer appends any the reviewer did not account for.
 import {
+  buildHeader,
   isFenceClose,
   markerBelongsToRule,
   matchFenceOpen,
   OFF_DIFF_FINDINGS_HEADING,
+  PRE_EXISTING_FINDINGS_HEADING,
   parseMarker,
   RESOLVED_FINDINGS_HEADING,
   type FenceState,
@@ -31,6 +33,18 @@ const BULLET = /^\s{0,3}[-*+]\s+/;
 /** Path plus title, as `prior.ts` matches inline comments. Lines move. */
 export function findingKey(finding: Pick<CarriedFinding, "path" | "title">): string {
   return `${finding.path}\n${finding.title}`;
+}
+
+/** A SHA-qualified line citation records which snapshot the reviewer checked. */
+export function citesLineAt(text: string, sha: string): boolean {
+  return [...text.matchAll(/`([^`\r\n]+)`/g)].some(match => {
+    const location = match[1]!;
+    return location.startsWith(`${sha}:`) && /^.+:[1-9]\d*$/.test(location.slice(sha.length + 1));
+  });
+}
+
+export function hasNonBlockingBaselineEvidence(text: string, base: string | null | undefined): boolean {
+  return base != null && /^Pre-existing \(none\): /i.test(parseFindingBullet(text)?.title ?? "") && citesLineAt(text, base);
 }
 
 function stripSuffix(text: string): string {
@@ -150,46 +164,65 @@ function markerLineIndex(lines: string[]): number {
 }
 
 /** The open and resolved findings one summary body lists. */
-export function summaryFindings(body: string): { open: CarriedFinding[]; resolved: CarriedFinding[] } {
+export function summaryFindings(body: string, base?: string | null): { open: CarriedFinding[]; resolved: CarriedFinding[] } {
   // A marker that shares the last bullet's line must not hide that bullet.
   const lines = body.replace(/<!--\s*slopcop:/, "\n$&").split(/\r?\n/);
   const marker = markerLineIndex(lines);
+  const open = findSection(lines, OFF_DIFF_FINDINGS_HEADING, marker)?.items ?? [];
+  if (base !== undefined) {
+    const listed = findSection(lines, PRE_EXISTING_FINDINGS_HEADING, marker)?.items ?? [];
+    open.push(...listed.filter(item => !hasNonBlockingBaselineEvidence(item.text, base)));
+  }
   return {
-    open: findSection(lines, OFF_DIFF_FINDINGS_HEADING, marker)?.items ?? [],
+    open,
     resolved: findSection(lines, RESOLVED_FINDINGS_HEADING, marker)?.items ?? [],
   };
 }
 
-/**
- * Every off-diff finding still open across this rule's earlier summaries on
- * the PR. A finding is open once any summary lists it under the off-diff
- * heading, until a later summary lists it as resolved. Reading every summary,
- * not just the latest, needs no stored state and recovers findings that a
- * summary written before carrying existed already dropped.
- */
+interface FindingComment {
+  body: string;
+  createdAt: number;
+  author: string | null;
+  path?: string | null;
+  line?: number | null;
+}
+
+function inlineFinding(comment: FindingComment, ruleName: string): CarriedFinding | null {
+  if (!comment.path) return null;
+  const header = buildHeader("inline", ruleName);
+  const body = comment.body.trimStart();
+  if (!body.startsWith(header)) return null;
+  const text = body.slice(header.length).split("<!-- slopcop:")[0]!.trim();
+  const location = comment.line == null ? comment.path : `${comment.path}:${comment.line}`;
+  return parseFindingBullet(`- \`${location}\` — ${text.replace(/\s+/g, " ")}`);
+}
+
+/** Open findings from prior summaries and the authenticated bot's inline comments. */
 export function collectCarriedFindings(
-  comments: { body: string; createdAt: number; author: string | null }[],
+  comments: FindingComment[],
   ruleName: string,
-  options: { excludeRunId?: string; author?: string | null } = {},
+  options: { excludeRunId?: string; author?: string | null; baseForRun?: (runId: string) => string | null } = {},
 ): CarriedFinding[] {
-  const summaries = comments
-    .filter(comment => {
-      const marker = parseMarker(comment.body);
-      return marker !== null &&
-        marker.kind === "summary" &&
-        markerBelongsToRule(marker, ruleName) &&
-        marker.run !== options.excludeRunId &&
-        // Anyone can type a marker; only SlopCop's own account lists or resolves findings.
-        (options.author == null || comment.author === options.author);
-    })
-    .sort((a, b) => a.createdAt - b.createdAt);
+  const events = comments.flatMap(comment => {
+    const marker = parseMarker(comment.body);
+    if (marker === null || !markerBelongsToRule(marker, ruleName) || marker.run === options.excludeRunId) return [];
+    if (options.author === null || (options.author !== undefined && comment.author !== options.author)) return [];
+    if (marker.kind === "summary") {
+      const { open, resolved } = summaryFindings(comment.body, options.baseForRun?.(marker.run) ?? null);
+      return [{ createdAt: comment.createdAt, open, resolved: resolved.filter(item => citesLineAt(item.text, marker.sha)) }];
+    }
+    // Inline comments are actionable findings. Never admit one without verifying the bot's identity.
+    if (marker.kind !== "inline" || options.author == null) return [];
+    const finding = inlineFinding(comment, ruleName);
+    return finding === null ? [] : [{ createdAt: comment.createdAt, open: [finding], resolved: [] }];
+  }).sort((a, b) => a.createdAt - b.createdAt);
   const open = new Map<string, CarriedFinding>();
   // Summaries sharing a timestamp have no reliable order, and one summary can
   // list a finding in both sections. Either way the open listing wins.
-  for (let start = 0; start < summaries.length;) {
+  for (let start = 0; start < events.length;) {
     let end = start;
-    while (end < summaries.length && summaries[end]!.createdAt === summaries[start]!.createdAt) end += 1;
-    const group = summaries.slice(start, end).map(comment => summaryFindings(comment.body));
+    while (end < events.length && events[end]!.createdAt === events[start]!.createdAt) end += 1;
+    const group = events.slice(start, end);
     for (const { resolved } of group) for (const item of resolved) open.delete(findingKey(item));
     // A Map keeps first-seen order; a re-listing updates the wording.
     for (const { open: listed } of group) for (const item of listed) open.set(findingKey(item), item);
@@ -201,17 +234,18 @@ export function collectCarriedFindings(
 export function formatCarriedFindings(findings: CarriedFinding[]): string {
   if (findings.length === 0) return "";
   const rows = findings.map(({ path, line, title, text }) => JSON.stringify({ path, line, title, text }));
-  return `## OPEN OFF-DIFF FINDINGS FROM EARLIER REVIEWS
+  return `## OPEN FINDINGS FROM EARLIER REVIEWS
 
-Earlier reviews by this rule listed these findings under
-\`${OFF_DIFF_FINDINGS_HEADING}\`, and no later review resolved them. Re-check
-each one at the current head. This applies to an incremental review too: for
+Earlier reviews by this rule posted these findings, and no later review
+resolved them. Re-check each one at the current head. This applies to an incremental review too: for
 this re-check, read each finding's \`path\` at the head even when the patch does
 not touch it.
 
-- Still present: list it again under \`${OFF_DIFF_FINDINGS_HEADING}\`.
-- Fixed, or no longer applies: list it under \`${RESOLVED_FINDINGS_HEADING}\`,
-  one line saying what fixed it or why it no longer applies.
+- Still present or not verified fixed: list it under \`${OFF_DIFF_FINDINGS_HEADING}\`.
+- Verified fixed: list it under \`${RESOLVED_FINDINGS_HEADING}\`, with the
+  new-head citation \`HEAD_SHA:path:line\` and what removed the fault. An author
+  reply is not proof. If the fix is in a different path, say how it removes
+  the fault linked to the earlier finding.
 
 Copy each finding's path and title exactly as given here, in this form (the
 line number may change):

@@ -692,7 +692,7 @@ describe("carrying open off-diff findings", () => {
     priorSummary();
     await postInline();
     const body = decorateBody(
-      "### Resolved since the last review\n\n- `src/access.ts:32` — **Restore the access check.** The guard is back.",
+      "### Resolved since the last review\n\n- `src/access.ts:32` — **Restore the access check.** The guard is back at `abc123:src/access.ts:32`.",
       "summary", fields,
     );
     const { store, harness } = await finishThreadWith(body);

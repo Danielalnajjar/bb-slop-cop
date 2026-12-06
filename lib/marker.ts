@@ -23,6 +23,7 @@ const CANONICAL_MARKER_PATTERN =
   /<!--\s*slopcop:rule=(\S+)\s+run=(\S+)\s+sha=([0-9a-f]{40})\s+kind=(summary|inline)\s*-->/g;
 export const OFF_DIFF_FINDINGS_HEADING = "### Findings outside the PR diff";
 /** Carried off-diff findings the reviewer re-checked and found fixed or moot. */
+export const PRE_EXISTING_FINDINGS_HEADING = "### Pre-existing findings";
 export const RESOLVED_FINDINGS_HEADING = "### Resolved since the last review";
 /** Separate metadata tag identifying a summary carried forward without a new review. */
 export const CARRIED_REVIEW_MARKER_PREFIX = "<!-- slopcop-carried:from=";

@@ -747,6 +747,11 @@ export function createStore(db: Database) {
       };
     },
 
+    getReviewBase(runId: string): string | null {
+      const row = db.prepare("SELECT review_base_sha FROM runs WHERE id = ?").get(runId) as Row | undefined;
+      return typeof row?.review_base_sha === "string" ? row.review_base_sha : null;
+    },
+
     setReviewBase(runId: string, baseSha: string): void {
       db.prepare(`UPDATE runs SET review_base_sha = ? WHERE id = ?`).run(baseSha, runId);
     },
