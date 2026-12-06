@@ -14,7 +14,7 @@
 import { createHash } from "node:crypto";
 import type { Database } from "./db";
 import { COMMIT_DIFF_OPTIONS, REVIEW_GIT_OPTIONS } from "./review-delta";
-import { citesLineAt, hasNonBlockingBaselineEvidence } from "./carry";
+import { citesLineAt, hasNonBlockingBaselineEvidence, parseFindingBullet } from "./carry";
 import { incompleteReviewReason } from "./verify";
 import type { GhClient } from "./gh";
 import type { Rule } from "./types";
@@ -443,7 +443,7 @@ ${earlier.length === 0 ? "None." : earlier.map(formatPriorFinding).join("\n")}`
   Cite \`${head}:path:line\` and explain what removed the fault. An author reply
   is not proof.
   With no earlier findings, write only \`None.\`
-- Under \`${MUST_FIX_HEADING}\`, list only additional must-fix problems ${followUp ? "introduced by the fix" : "in the full range"}.
+- Under \`${MUST_FIX_HEADING}\`, list only additional must-fix problems ${followUp ? "introduced by the fix, plus sensitive Pre-existing findings the rule keeps blocking" : "in the full range"}.
 `
     : `- Under \`${MUST_FIX_HEADING}\`, list each must-fix finding.
 `;
@@ -976,7 +976,7 @@ export function parseCommitVerdict(
     const noteBullets = readBullets(notes);
     if (noteBullets === "invalid") return incomplete("the notes section must be bullets or only 'None.'");
     const listedNotes = noteBullets === "none" ? [] : noteBullets;
-    if (listedNotes.some(text => /\*\*Pre-existing\b/i.test(text) && !hasNonBlockingBaselineEvidence(text, review.baseSha))) {
+    if (listedNotes.some(text => /^Pre-existing\b/i.test(parseFindingBullet(text)?.title ?? "") && !hasNonBlockingBaselineEvidence(text, review.baseSha))) {
       return incomplete("a non-blocking Pre-existing finding needs class none and a pinned merge-base line citation", true);
     }
     listedNotes.forEach((text, index) => findings.push(toFinding(text, `${review.id}.N${index + 1}`, "note", review.id)));

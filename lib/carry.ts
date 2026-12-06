@@ -12,6 +12,7 @@ import {
   markerBelongsToRule,
   matchFenceOpen,
   OFF_DIFF_FINDINGS_HEADING,
+  PRE_EXISTING_FINDINGS_HEADING,
   parseMarker,
   RESOLVED_FINDINGS_HEADING,
   type FenceState,
@@ -163,12 +164,17 @@ function markerLineIndex(lines: string[]): number {
 }
 
 /** The open and resolved findings one summary body lists. */
-export function summaryFindings(body: string): { open: CarriedFinding[]; resolved: CarriedFinding[] } {
+export function summaryFindings(body: string, base?: string | null): { open: CarriedFinding[]; resolved: CarriedFinding[] } {
   // A marker that shares the last bullet's line must not hide that bullet.
   const lines = body.replace(/<!--\s*slopcop:/, "\n$&").split(/\r?\n/);
   const marker = markerLineIndex(lines);
+  const open = findSection(lines, OFF_DIFF_FINDINGS_HEADING, marker)?.items ?? [];
+  if (base !== undefined) {
+    const listed = findSection(lines, PRE_EXISTING_FINDINGS_HEADING, marker)?.items ?? [];
+    open.push(...listed.filter(item => !hasNonBlockingBaselineEvidence(item.text, base)));
+  }
   return {
-    open: findSection(lines, OFF_DIFF_FINDINGS_HEADING, marker)?.items ?? [],
+    open,
     resolved: findSection(lines, RESOLVED_FINDINGS_HEADING, marker)?.items ?? [],
   };
 }
@@ -195,13 +201,16 @@ function inlineFinding(comment: FindingComment, ruleName: string): CarriedFindin
 export function collectCarriedFindings(
   comments: FindingComment[],
   ruleName: string,
-  options: { excludeRunId?: string; author?: string | null } = {},
+  options: { excludeRunId?: string; author?: string | null; baseForRun?: (runId: string) => string | null } = {},
 ): CarriedFinding[] {
   const events = comments.flatMap(comment => {
     const marker = parseMarker(comment.body);
     if (marker === null || !markerBelongsToRule(marker, ruleName) || marker.run === options.excludeRunId) return [];
-    if (options.author != null && comment.author !== options.author) return [];
-    if (marker.kind === "summary") return [{ createdAt: comment.createdAt, ...summaryFindings(comment.body) }];
+    if (options.author === null || (options.author !== undefined && comment.author !== options.author)) return [];
+    if (marker.kind === "summary") {
+      const { open, resolved } = summaryFindings(comment.body, options.baseForRun?.(marker.run) ?? null);
+      return [{ createdAt: comment.createdAt, open, resolved: resolved.filter(item => citesLineAt(item.text, marker.sha)) }];
+    }
     // Inline comments are actionable findings. Never admit one without verifying the bot's identity.
     if (marker.kind !== "inline" || options.author == null) return [];
     const finding = inlineFinding(comment, ruleName);
@@ -235,7 +244,8 @@ not touch it.
 - Still present or not verified fixed: list it under \`${OFF_DIFF_FINDINGS_HEADING}\`.
 - Verified fixed: list it under \`${RESOLVED_FINDINGS_HEADING}\`, with the
   new-head citation \`HEAD_SHA:path:line\` and what removed the fault. An author
-  reply is not proof.
+  reply is not proof. If the fix is in a different path, say how it removes
+  the fault linked to the earlier finding.
 
 Copy each finding's path and title exactly as given here, in this form (the
 line number may change):

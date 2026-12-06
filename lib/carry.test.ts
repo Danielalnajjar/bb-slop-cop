@@ -100,6 +100,17 @@ describe("inline finding follow-ups", () => {
     }], RULE, { author: "slopcop-bot" })).toEqual([]);
   });
 
+  it("ignores an uncited closure or unsafe classification in a summary posted before amendment", () => {
+    const prior = history(offDiff(ACCESS), [
+      resolved(`${ACCESS} Author says it is fixed.`),
+      "### Pre-existing findings",
+      "",
+      "- `src/pay.ts:7` — **Pre-existing (money): Preserve paid access.** Same at `base:src/pay.ts:7`.",
+    ].join("\n\n"));
+    const carried = collectCarriedFindings(prior, RULE, { author: "slopcop-bot", baseForRun: () => "base" });
+    expect(carried.map(finding => finding.path)).toEqual(["src/access.ts", "src/pay.ts"]);
+  });
+
   it("only gives evidenced class-none findings a non-blocking disposition", () => {
     const body = summary("run_2", [
       "### Pre-existing findings",
@@ -162,10 +173,10 @@ describe("review round 1 regressions", () => {
   });
 
   it("ignores summaries another account wrote with a copied marker", () => {
-    const [opened, forged] = history(offDiff(ACCESS), resolved(ACCESS));
+    const [opened, forged] = history(offDiff(ACCESS), resolved(`${ACCESS} Fixed at \`sha_run_2:src/access.ts:32\`.`));
     const prior = [opened!, { ...forged!, author: "someone-else" }];
     expect(collectCarriedFindings(prior, RULE, { author: "slopcop-bot" })).toHaveLength(1);
-    expect(collectCarriedFindings(prior, RULE)).toHaveLength(0);
+    expect(collectCarriedFindings(prior, RULE, { author: null })).toHaveLength(0);
   });
 
   it("keeps a finding a preface repeats open in the next review", () => {
@@ -290,7 +301,7 @@ describe("the open set across every earlier summary", () => {
     const prior = history(
       offDiff(ACCESS, RETRY),
       "Clean incremental review.",
-      `${offDiff(RETRY)}\n\n${resolved("- `src/access.ts:32` — **Restore the access check.** Restored at `sha_run_2:src/access.ts:32`.")}`,
+      `${offDiff(RETRY)}\n\n${resolved("- `src/access.ts:32` — **Restore the access check.** Restored at `sha_run_3:src/access.ts:32`.")}`,
     );
     const d = finish("run_4", "Nothing new.", prior)!;
     expect(d.body).toContain(RETRY);

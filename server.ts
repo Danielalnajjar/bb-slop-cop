@@ -1075,6 +1075,7 @@ export default async function plugin(bb: BbPluginApi) {
     let priorComments: ReturnType<typeof collectPriorComments> = [];
     let carriedFindings: CarriedFinding[] = [];
     try {
+      const author = await requireReviewLogin();
       const [issues, review, reviews] = await waitForWork(() => Promise.all([
         gh.listIssueComments(rule.repo, pullRequest.number),
         gh.listReviewComments(rule.repo, pullRequest.number),
@@ -1083,8 +1084,11 @@ export default async function plugin(bb: BbPluginApi) {
       priorComments = collectPriorComments(
         [...issues, ...review, ...reviews],
         rule.name,
+        author,
       );
-      carriedFindings = collectCarriedFindings([...issues, ...review, ...reviews], rule.name, { excludeRunId: runId, author: ghLogin });
+      carriedFindings = collectCarriedFindings([...issues, ...review, ...reviews], rule.name, {
+        excludeRunId: runId, author, baseForRun: store.getReviewBase,
+      });
     } catch (error) {
       throwIfDispatchAborted();
       bb.log.warn(
@@ -2035,7 +2039,7 @@ export default async function plugin(bb: BbPluginApi) {
               }
               if (hasMarkedSummary(verified)) {
                 if (read.carried.length === 0 && !isFollowUp &&
-                    ![...read.issues, ...read.reviews].some(comment => comment.body.includes(PRE_EXISTING_FINDINGS_HEADING))) return verified;
+                    !ownSummaryComment(run, read)?.body.includes(PRE_EXISTING_FINDINGS_HEADING)) return verified;
                 const amended = await amendPostedSummary(run, read, verified, () => waitForWork(() => runVerify()));
                 if (amended !== null) return amended;
                 if (read.carried.length === 0) return verified;
@@ -2088,8 +2092,15 @@ export default async function plugin(bb: BbPluginApi) {
     carried: CarriedFinding[];
   }
 
+  async function requireReviewLogin(): Promise<string> {
+    ghLogin ??= await waitForWork(() => gh.authenticatedLogin());
+    if (ghLogin === null) throw new Error("could not identify SlopCop's GitHub account to verify findings");
+    return ghLogin;
+  }
+
   /** This PR's summaries and earlier unresolved findings. */
   async function readCarry(run: Run, before?: number): Promise<CarryRead> {
+    const author = await requireReviewLogin();
     const [issues, reviews, inline] = await waitForWork(() => Promise.all([
       gh.listIssueComments(run.repo, run.prNumber),
       gh.listReviews(run.repo, run.prNumber),
@@ -2099,7 +2110,9 @@ export default async function plugin(bb: BbPluginApi) {
     return {
       issues,
       reviews,
-      carried: collectCarriedFindings(history, run.ruleName, { excludeRunId: run.id, author: ghLogin }),
+      carried: collectCarriedFindings(history, run.ruleName, {
+        excludeRunId: run.id, author, baseForRun: store.getReviewBase,
+      }),
     };
   }
 
@@ -2115,6 +2128,16 @@ export default async function plugin(bb: BbPluginApi) {
     await waitForWork(() => Promise.allSettled(older));
   }
 
+  function isRunSummary(run: Run, comment: GhComment): boolean {
+    const marker = parseMarker(comment.body);
+    return marker?.kind === "summary" && marker.run === run.id;
+  }
+
+  function ownSummaryComment(run: Run, read: CarryRead): GhComment | undefined {
+    return [...read.issues, ...read.reviews].find(comment =>
+      ghLogin !== null && comment.author === ghLogin && isRunSummary(run, comment));
+  }
+
   /**
    * The reviewer posted this run's summary itself. Edit that comment to add
    * any carried finding it left out, and to put the off-diff heading where
@@ -2127,17 +2150,11 @@ export default async function plugin(bb: BbPluginApi) {
     verified: VerifyResult,
     reverify: () => Promise<VerifyResult>,
   ): Promise<VerifyResult | null> {
-    const marked = (comment: GhComment) => {
-      const marker = parseMarker(comment.body);
-      return marker?.kind === "summary" && marker.run === run.id;
-    };
-    // Anyone can copy a marker; only a summary from SlopCop's account is edited.
-    const ownSummary = (comment: GhComment) => marked(comment) && (ghLogin === null || comment.author === ghLogin);
-    const issue = read.issues.find(ownSummary);
-    const posted = issue ?? read.reviews.find(ownSummary);
+    const posted = ownSummaryComment(run, read);
+    const issue = posted !== undefined && read.issues.includes(posted);
     if (posted === undefined) {
       // Only another account's copy: this run has no summary of its own yet.
-      if ([...read.issues, ...read.reviews].some(marked)) return null;
+      if ([...read.issues, ...read.reviews].some(comment => isRunSummary(run, comment))) return null;
       throw new Error("this run's summary was verified but missing from the read that checks carried off-diff findings");
     }
     const amended = summaryToPost({
@@ -2150,8 +2167,8 @@ export default async function plugin(bb: BbPluginApi) {
       isFollowUp: run.previousVerifiedHead !== null,
     });
     if (amended === null || amended.body === posted.body.trim()) return verified;
-    await waitForWork(() => issue !== undefined
-      ? gh.request("PATCH", `repos/${run.repo}/issues/comments/${issue.id}`, { body: amended.body })
+    await waitForWork(() => issue
+      ? gh.request("PATCH", `repos/${run.repo}/issues/comments/${posted.id}`, { body: amended.body })
       : gh.request("PUT", `repos/${run.repo}/pulls/${run.prNumber}/reviews/${posted.id}`, { body: amended.body }));
     bb.log.info(
       amended.appended > 0
