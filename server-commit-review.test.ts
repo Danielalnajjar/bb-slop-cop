@@ -42,15 +42,15 @@ function verdict(
   id: string,
   word: "pass" | "findings",
   files = FILES,
-  follow?: { prior: string; earlier: string[]; fullRange?: boolean; head?: string; base?: string },
+  follow?: { prior?: string; earlier?: string[]; fullRange?: boolean; head?: string; base?: string },
 ): string {
   return [
     `SlopCop commit verdict: ${word}`,
     "",
-    ...(follow === undefined ? [] : ["## Earlier findings", "", ...follow.earlier, ""]),
+    ...(follow?.earlier === undefined ? [] : ["## Earlier findings", "", ...follow.earlier, ""]),
     "## Must-fix findings",
     "",
-    word === "pass" || follow !== undefined ? "None." : "- `src/a.ts:4` — **Charge once.** The retry charges twice.",
+    word === "pass" || follow?.earlier !== undefined ? "None." : "- `src/a.ts:4` — **Charge once.** The retry charges twice.",
     "",
     "## Reviewed files",
     "",
@@ -58,7 +58,7 @@ function verdict(
     "",
     commitMarker({
       id, headSha: follow?.head ?? HEAD, baseSha: follow?.base ?? BASE,
-      priorReviewId: follow?.prior ?? null, interdiffTree: follow === undefined || follow.fullRange ? null : TREE,
+      priorReviewId: follow?.prior ?? null, interdiffTree: follow?.prior === undefined || follow.fullRange ? null : TREE,
     }, word),
   ].join("\n");
 }
@@ -319,26 +319,39 @@ describe("commit reviews", () => {
     }
   });
 
-  it("holds the sweep during the repair grace window before finishing turn 2", async () => {
+  it("holds the sweep during the repair grace window, ignores stale sweep overlap, and blocks findings->pass downgrade", async () => {
     const t = await setup();
-    const threadStatus: "idle" | "running" = "idle";
     let threadOutput = "";
+    let triggerOverlapSweep: (() => Promise<void>) | null = null;
     t.harness.inspection.sdk.stub("threads.get", ({ threadId }) =>
-      makeThreadResponse({ id: threadId, status: threadStatus, providerId: "codex" }));
+      makeThreadResponse({ id: threadId, status: "idle", providerId: "codex" }));
     t.harness.inspection.sdk.stub("threads.output", () => ({ output: threadOutput }) as never);
+    t.harness.inspection.sdk.stub("threads.send", async () => {
+      if (triggerOverlapSweep !== null) await triggerOverlapSweep();
+      return { ok: true };
+    });
     try {
       const { id } = await t.start();
-      threadOutput = `${verdict(id, "pass")}\nstray`;
+      // Turn 1 had a valid findings verdict + all files covered, failing only on prose inside ## Notes.
+      threadOutput = `${verdict(id, "findings").replace("## Reviewed files", "## Notes\n\nProse in notes.\n\n## Reviewed files")}`;
+      triggerOverlapSweep = async () => {
+        // Simulated sweep overlapping threads.send must NOT enqueue Turn 1 output or end the review.
+        await vi.advanceTimersByTimeAsync(15_000);
+      };
       await t.idle(threadOutput);
+      triggerOverlapSweep = null;
+      expect(await t.show(id)).toMatchObject({ status: "running" });
       expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
-      // Within 15s grace window sweep does not finish with Turn 1's stale output.
+      // Persisted grace window prevents premature fail while Turn 2 is pending.
       await vi.advanceTimersByTimeAsync(10_000);
       expect(await t.show(id)).toMatchObject({ status: "running" });
-      // Once Turn 2 finishes after grace window, sweep settles it without a second repair.
-      threadOutput = verdict(id, "pass");
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(await t.show(id)).toMatchObject({ status: "pass" });
+      // Attempting to downgrade Turn 1's `findings` to `pass` in Turn 2 fails closed.
+      await t.idle(verdict(id, "pass"));
       expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+      expect(await t.show(id)).toMatchObject({
+        status: "incomplete",
+        detail: "format repair cannot downgrade a findings verdict to pass",
+      });
     } finally {
       await t.stop();
     }
@@ -777,7 +790,7 @@ describe("later candidates for the same change", () => {
     }
   });
 
-  it("compares only with a verdict for the same change key when SHAs differ, but carries exact SHAs across change keys", async () => {
+  it("compares only with a verdict for the same change key when SHAs differ, but carries exact SHAs when no open prior findings remain", async () => {
     const t = await setup({ prepare: preparing({ kind: "unchanged", tree: TREE }) });
     try {
       const priorId = await firstFindings(t);
@@ -791,9 +804,36 @@ describe("later candidates for the same change", () => {
       expect(t.harness.inspection.experimental_hostRpcCalls).toHaveLength(1);
       expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
 
-      // Different SHAs on another change key stay isolated from incremental follow-up.
-      expect(await t.start("other-branch", { head: HEAD_2 })).toMatchObject({ mode: "full", priorReviewId: null, status: "running" });
+      // Cross-key attack: `other-branch` fresh-passes H2 while `feature-x` still has F1 open;
+      // submitting H2 on `feature-x` must NOT carry `other-branch`'s pass and must run with prior F1.
+      const otherFull = await t.start("other-branch", { head: HEAD_2 });
+      expect(otherFull).toMatchObject({ mode: "full", priorReviewId: null, status: "running" });
       expect(t.harness.inspection.experimental_hostRpcCalls[1]).toMatchObject({ input: { prior: null } });
+      await t.idle(verdict(otherFull.id, "pass", FILES, { head: HEAD_2 }), otherFull.threadId!);
+      const blockedByOpen = await t.start("feature-x", { head: HEAD_2 });
+      expect(blockedByOpen).toMatchObject({ mode: "carried", status: "findings", priorReviewId: priorId });
+      expect(t.harness.inspection.experimental_hostRpcCalls).toHaveLength(3);
+
+      // Same-key rollback attack: pass on HEAD_3 -> findings on HEAD_2 -> roll back to HEAD_3:
+      const tRollback = await setup();
+      try {
+        const cleanStart = await tRollback.start("rb-key", { base: BASE_2, head: HEAD });
+        await tRollback.idle(verdict(cleanStart.id, "pass", FILES, { base: BASE_2, head: HEAD }), cleanStart.threadId!);
+        await vi.advanceTimersByTimeAsync(10);
+        const rbFindings = await tRollback.start("rb-key", { base: BASE_2, head: HEAD_2 });
+        await tRollback.idle(
+          verdict(rbFindings.id, "findings", FILES, { prior: cleanStart.id, earlier: ["None."], base: BASE_2, head: HEAD_2, fullRange: true })
+            .replace("## Must-fix findings\n\nNone.", "## Must-fix findings\n\n- `src/a.ts:1` — **Rollback bug.** Still broken."),
+          rbFindings.threadId!,
+        );
+        expect(await tRollback.show(rbFindings.id)).toMatchObject({ status: "findings" });
+        await vi.advanceTimersByTimeAsync(10);
+        const rolledBack = await tRollback.start("rb-key", { base: BASE_2, head: HEAD });
+        // Must NOT blindly carry `cleanStart`'s pass over `rbFindings`'s open must-fix!
+        expect(rolledBack).toMatchObject({ mode: "full", status: "running", priorReviewId: rbFindings.id });
+      } finally {
+        await tRollback.stop();
+      }
     } finally {
       await t.stop();
     }
@@ -843,7 +883,7 @@ describe("commit review sweep", () => {
       patchId: null, headSha: HEAD, baseSha: BASE, branch: BRANCH, mode: "full", priorReviewId: null,
       interdiffTree: null, scopeNote: null, files: FILES, diffDelivery: "attached", status: "running",
       verdict: null, findings: [], body: null, detail: null, threadId: null, provider: "codex",
-      model: "gpt-test", modelSource: "requested", repairAttempted: false, startedAt: Date.now(), finishedAt: null,
+      model: "gpt-test", modelSource: "requested", repairAttempted: false, repairMinVerdict: null, repairRequestedAt: null, startedAt: Date.now(), finishedAt: null,
       ...overrides,
     };
   }

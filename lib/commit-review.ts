@@ -84,6 +84,8 @@ export interface CommitReview {
   model: string | null;
   modelSource: "requested" | "fallback" | null;
   repairAttempted: boolean;
+  repairMinVerdict?: CommitVerdict | null;
+  repairRequestedAt?: number | null;
   startedAt: number;
   finishedAt: number | null;
 }
@@ -119,6 +121,8 @@ function rowToReview(row: Row): CommitReview {
     model: text("model"),
     modelSource: text("model_source") as CommitReview["modelSource"],
     repairAttempted: Boolean(row.repair_attempted),
+    repairMinVerdict: (row.repair_min_verdict == null ? null : String(row.repair_min_verdict)) as CommitVerdict | null,
+    repairRequestedAt: row.repair_requested_at == null ? null : Number(row.repair_requested_at),
     startedAt: Number(row.started_at),
     finishedAt: row.finished_at === null ? null : Number(row.finished_at),
   };
@@ -126,7 +130,7 @@ function rowToReview(row: Row): CommitReview {
 
 export type CommitReviewOutcome =
   | { status: "pass" | "findings"; body: string; findings: CommitFinding[] }
-  | { status: "incomplete"; detail: string; body: string | null; repairable?: boolean };
+  | { status: "incomplete"; detail: string; body: string | null; repairable?: boolean; repairVerdict?: CommitVerdict };
 
 export interface CommitReviewer {
   provider: string | null;
@@ -145,24 +149,26 @@ export function createCommitReviewStore(db: Database) {
       db.prepare(
         `INSERT INTO commit_reviews (id, rule_id, rule_name, repo, change_key, policy, patch_id, head_sha, base_sha, branch,
            mode, prior_review_id, interdiff_tree, scope_note, files, diff_delivery, status, verdict, findings, body,
-           detail, thread_id, provider, model, model_source, repair_attempted, started_at, finished_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           detail, thread_id, provider, model, model_source, repair_attempted, repair_min_verdict, repair_requested_at, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         review.id, review.ruleId, review.ruleName, review.repo, review.changeKey, review.policy, review.patchId, review.headSha,
         review.baseSha, review.branch, review.mode, review.priorReviewId, review.interdiffTree,
         review.scopeNote, JSON.stringify(review.files), review.diffDelivery, review.status, review.verdict,
         JSON.stringify(review.findings), review.body, review.detail, review.threadId, review.provider,
-        review.model, review.modelSource, review.repairAttempted ? 1 : 0, review.startedAt, review.finishedAt,
+        review.model, review.modelSource, review.repairAttempted ? 1 : 0,
+        review.repairMinVerdict ?? null, review.repairRequestedAt ?? null, review.startedAt, review.finishedAt,
       );
     },
     setThread(id: string, threadId: string): void {
       db.prepare(`UPDATE commit_reviews SET thread_id = ? WHERE id = ?`).run(threadId, id);
     },
     /** Atomically claims the one allowed format-repair turn while the review is still running. */
-    claimRepair(id: string): boolean {
+    claimRepair(id: string, minVerdict: CommitVerdict | null, requestedAt = Date.now()): boolean {
       const result = db.prepare(
-        `UPDATE commit_reviews SET repair_attempted = 1 WHERE id = ? AND status = 'running' AND repair_attempted = 0`,
-      ).run(id) as { changes: number };
+        `UPDATE commit_reviews SET repair_attempted = 1, repair_min_verdict = ?, repair_requested_at = ?
+         WHERE id = ? AND status = 'running' AND repair_attempted = 0`,
+      ).run(minVerdict, requestedAt, id) as { changes: number };
       return result.changes > 0;
     },
     findByThread(threadId: string): CommitReview | null {
@@ -530,25 +536,31 @@ export function buildFormatRepairPrompt(
   review: CommitReview,
   prior: CommitReview | null,
   detail: string,
+  lockedVerdict: CommitVerdict = "pass",
 ): string {
   const hasPrior = prior !== null;
   const earlier = hasPrior ? openMustFix(prior) : [];
-  const exampleVerdict = earlier.length > 0 ? "findings" : "pass";
+  const earlierLines = earlier.length === 0
+    ? "    None."
+    : earlier.map(finding => `    - ${finding.id} — resolved|open — <reason>`).join("\n");
+  const mustFixExample = lockedVerdict === "findings"
+    ? "    - `path:line` — **Title.** Keep each must-fix finding from your previous turn."
+    : "    None.";
   return `Your previous final message could not be parsed by SlopCop: ${detail}
 
 Do not re-run the review or inspect files again. Reformat your exact verdict,
 findings, notes, and reviewed paths into a final message matching this exact
-template, preserving all earlier finding IDs and the exact marker:
+structure, preserving all earlier finding IDs and keeping your verdict (\`${lockedVerdict}\`):
 
-    ${VERDICT_LINE_PREFIX} ${exampleVerdict}
+    ${VERDICT_LINE_PREFIX} ${lockedVerdict}
 ${hasPrior ? `
     ${EARLIER_FINDINGS_HEADING}
 
-    ${earlier.length === 0 ? "None." : `- ${earlier[0]!.id} — resolved|open — <reason>`}
+${earlierLines}
 ` : ""}
     ${MUST_FIX_HEADING}
 
-    None.
+${mustFixExample}
 
     ${NOTES_HEADING}
 
@@ -559,10 +571,10 @@ ${hasPrior ? `
     - path/one
     - path/two
 
-    ${commitMarker(review, exampleVerdict)}
+    ${commitMarker(review, lockedVerdict)}
 
 Requirements:
-- Put \`${VERDICT_LINE_PREFIX} pass\` or \`${VERDICT_LINE_PREFIX} findings\` matching the \`verdict=\` field in the marker.
+- Keep your exact verdict (\`${lockedVerdict}\`) on both \`${VERDICT_LINE_PREFIX} ${lockedVerdict}\` and in the final marker line.${lockedVerdict === "findings" ? "\n- Preserve your `findings` verdict and every must-fix finding from your previous turn; do not downgrade findings to `pass`." : ""}
 - Use only these headings outside code fences: ${hasPrior ? "`## Earlier findings`, " : ""}\`## Must-fix findings\`, optional \`## Notes\`, and \`## Reviewed files\`.
 - Under \`## Must-fix findings\` and \`## Notes\`, use only bullet lines (\`- ...\`) or literally \`None.\` — no unbulleted prose paragraphs inside those sections.
 - Under \`## Reviewed files\`, list only the exact paths you already reviewed in your previous turn (one \`- path\` bullet per line, with no prose lines inside that section).
@@ -576,7 +588,7 @@ interface Section {
 
 const FENCE_RE = /^\s*(```|~~~)/;
 const HEADING_RE = /^\s{0,3}#{1,6}(\s|$)/;
-const PREAMBLE_SMUGGLE_RE = /(?:<!--|-->|\bverdict\b[*_`\s]*:|\bslopcop\s+commit\s+verdict\b|\breview\s+incomplete\b[*_`\s]*:)/i;
+const PREAMBLE_SMUGGLE_RE = /(?:<!--|-->|\b(?:verdict|must[- ]fix|findings?|block(?:ing|ers?)|slopcop\s+commit|review\s+incomplete)\b)/i;
 
 function stripVerdictEmphasis(line: string): string {
   return line.trim().replace(/^(?:\*\*|__)(.*)(?:\*\*|__)$/, "$1").trim();
@@ -600,6 +612,134 @@ function validateHarmlessPreamble(lines: string[]): string | null {
     }
   }
   return null;
+}
+
+function parseMarkerLine(raw: string, review: MarkerTarget): CommitVerdict | null {
+  const marker = /^<!-- slopcop-commit:(\S.*\S) -->$/.exec(raw.trim());
+  if (marker === null) return null;
+  const fields = new Map<string, string>();
+  for (const pair of marker[1]!.split(" ")) {
+    const match = /^(run|head|base|prior|tree|verdict)=(\S+)$/.exec(pair);
+    if (match === null || fields.has(match[1]!)) return null;
+    fields.set(match[1]!, match[2]!);
+  }
+  const expected: Array<[string, string | null]> = [
+    ["run", review.id],
+    ["head", review.headSha],
+    ["base", review.baseSha],
+    ["prior", review.priorReviewId],
+    ["tree", review.interdiffTree],
+  ];
+  for (const [key, value] of expected) {
+    if ((fields.get(key) ?? null) !== value) return null;
+  }
+  const verdict = fields.get("verdict");
+  return verdict === "pass" || verdict === "findings" ? verdict : null;
+}
+
+/**
+ * Only offer a single format-repair turn when turn 1 ALREADY completed a valid
+ * review of every required path, never reported `Review incomplete:`, had an
+ * exact matching marker and consistent verdict, and contains no pass/findings
+ * contradiction that repair could downgrade.
+ */
+function checkRepairEligibility(
+  message: string,
+  lines: string[],
+  review: MarkerTarget & Pick<CommitReview, "files">,
+  earlier: CommitFinding[],
+): CommitVerdict | null {
+  if (message.split("slopcop-commit:").length - 1 !== 1) return null;
+  let markerVerdict: CommitVerdict | null = null;
+  let markerCount = 0;
+  let fenced = false;
+  let verdictLineValue: string | null = null;
+  let verdictLineCount = 0;
+  let currentHeading: string | null = null;
+  let reviewedSections = 0;
+  let mustFixSections = 0;
+  let unexpectedHeadings = 0;
+  const reviewedPaths = new Set<string>();
+  const mustFixNonNone: string[] = [];
+  const earlierBullets: string[] = [];
+  const allowedHeadings = new Set([
+    MUST_FIX_HEADING.toLowerCase(),
+    NOTES_HEADING.toLowerCase(),
+    REVIEWED_FILES_HEADING.toLowerCase(),
+    ...(review.priorReviewId === null ? [] : [EARLIER_FINDINGS_HEADING.toLowerCase()]),
+  ]);
+
+  for (const line of lines) {
+    const isFence = FENCE_RE.test(line);
+    if (isFence) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced) continue;
+
+    if (/^\s*review\s+incomplete\s*:/i.test(line)) return null;
+
+    if (line.includes("slopcop-commit:")) {
+      const parsedMarker = parseMarkerLine(line, review);
+      if (parsedMarker === null) return null;
+      markerVerdict = parsedMarker;
+      markerCount += 1;
+      continue;
+    }
+
+    if (HEADING_RE.test(line)) {
+      currentHeading = line.trim().replace(/\s+/g, " ").toLowerCase();
+      if (!allowedHeadings.has(currentHeading)) unexpectedHeadings += 1;
+      if (currentHeading === REVIEWED_FILES_HEADING.toLowerCase()) reviewedSections += 1;
+      if (currentHeading === MUST_FIX_HEADING.toLowerCase()) mustFixSections += 1;
+      continue;
+    }
+
+    const stripped = stripVerdictEmphasis(line);
+    if (stripped.toLowerCase().startsWith(VERDICT_LINE_PREFIX.toLowerCase())) {
+      verdictLineCount += 1;
+      verdictLineValue = stripped.slice(VERDICT_LINE_PREFIX.length).trim().toLowerCase();
+      continue;
+    }
+
+    const trimmed = line.trim();
+    if (trimmed === "") continue;
+
+    if (currentHeading === REVIEWED_FILES_HEADING.toLowerCase()) {
+      const bullet = BULLET_RE.exec(line);
+      if (bullet !== null) reviewedPaths.add(bullet[1]!.trim().replace(/^`(.*)`$/, "$1"));
+    } else if (currentHeading === MUST_FIX_HEADING.toLowerCase()) {
+      if (!/^none\.?$/i.test(trimmed)) mustFixNonNone.push(trimmed);
+    } else if (currentHeading === EARLIER_FINDINGS_HEADING.toLowerCase()) {
+      const bullet = BULLET_RE.exec(line);
+      if (bullet !== null) earlierBullets.push(bullet[1]!.trim());
+    }
+  }
+
+  if (markerCount !== 1 || markerVerdict === null) return null;
+  if (verdictLineCount > 1) return null;
+  if (verdictLineCount === 1 && verdictLineValue !== markerVerdict) return null;
+  if (reviewedSections !== 1) return null;
+  if (review.files.some(path => !reviewedPaths.has(path))) return null;
+
+  let anyEarlierOpen = false;
+  const resolvedEarlierIds = new Set<string>();
+  for (const bullet of earlierBullets) {
+    const m = EARLIER_RE.exec(bullet);
+    if (m === null) continue;
+    const state = m[2]!.toLowerCase();
+    if (state === "open") anyEarlierOpen = true;
+    else if (state === "resolved") resolvedEarlierIds.add(m[1]!);
+  }
+  const hasMustFixContent = mustFixNonNone.length > 0;
+  if (markerVerdict === "pass") {
+    if (unexpectedHeadings > 0 || mustFixSections !== 1) return null;
+    if (hasMustFixContent || anyEarlierOpen) return null;
+    if (earlier.some(finding => !resolvedEarlierIds.has(finding.id))) return null;
+  }
+  if (markerVerdict === "findings" && !hasMustFixContent && !anyEarlierOpen && earlier.length === 0) return null;
+
+  return markerVerdict;
 }
 
 /**
@@ -693,15 +833,16 @@ export function parseCommitVerdict(
   }
   const inputs = incompleteReviewReason(message);
   if (inputs !== null) return { status: "incomplete", detail: inputs, body: message, repairable: false };
-  const incomplete = (detail: string): CommitReviewOutcome => ({
+  const lines = message.split(/\r?\n/);
+  const repairVerdict = checkRepairEligibility(message, lines, review, earlier);
+  const incomplete = (detail: string, forceNonRepairable = false): CommitReviewOutcome => ({
     status: "incomplete",
     detail: `unreadable verdict: ${detail}`,
     body: message,
-    repairable: true,
+    repairable: !forceNonRepairable && repairVerdict !== null,
+    ...(repairVerdict !== null && !forceNonRepairable ? { repairVerdict } : {}),
   });
   const hasPrior = review.priorReviewId !== null;
-
-  const lines = message.split(/\r?\n/);
   const mentions = message.split("slopcop-commit:").length - 1;
   if (mentions !== 1) return incomplete(`expected one slopcop-commit marker, found ${mentions}`);
   const marker = /^<!-- slopcop-commit:(\S.*\S) -->$/.exec(lines[lines.length - 1]!.trim());
@@ -757,7 +898,7 @@ export function parseCommitVerdict(
   const preambleError = validateHarmlessPreamble(lines.slice(0, verdictIndex));
   if (preambleError !== null) return incomplete(preambleError);
   const stated = stripVerdictEmphasis(lines[verdictIndex]!).slice(VERDICT_LINE_PREFIX.length).trim().toLowerCase();
-  if (stated !== verdict) return incomplete(`the verdict line says '${stated}' but the marker says '${verdict}'`);
+  if (stated !== verdict) return incomplete(`the verdict line says '${stated}' but the marker says '${verdict}'`, true);
 
   const all = sections(lines.slice(verdictIndex + 1, -1), [
     ...(hasPrior ? [EARLIER_FINDINGS_HEADING] : []),
@@ -805,8 +946,8 @@ export function parseCommitVerdict(
   }
 
   const open = openMustFix({ findings }).length;
-  if (verdict === "pass" && open > 0) return incomplete(`a pass verdict with ${open} open must-fix finding(s)`);
-  if (verdict === "findings" && open === 0) return incomplete("a findings verdict with no open must-fix finding");
+  if (verdict === "pass" && open > 0) return incomplete(`a pass verdict with ${open} open must-fix finding(s)`, true);
+  if (verdict === "findings" && open === 0) return incomplete("a findings verdict with no open must-fix finding", true);
 
   const reviewed = onlySection(all, REVIEWED_FILES_HEADING);
   if (typeof reviewed === "string") return incomplete(`the reviewed-files section is ${reviewed}`);

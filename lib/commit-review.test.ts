@@ -73,36 +73,43 @@ describe("parseCommitVerdict", () => {
   });
 
   it.each([
-    ["a pass that lists a must-fix", message({ mustFix: ["- `src/a.ts:1` — **Bad.** Fix it."] }), "pass verdict with 1 open"],
-    ["a findings verdict with no must-fix", message({ verdict: "findings" }), "no open must-fix"],
-    ["prose in the must-fix section", message({ mustFix: ["Nothing serious."] }), "bullets or only 'None.'"],
-    ["a follow-up marker on a full review", message({ marker: commitMarker({ ...REVIEW, priorReviewId: "commit_0", interdiffTree: "d".repeat(40) }, "pass") }), "names prior commit_0"],
-    ["a verdict line that disagrees with the marker", message({ markerVerdict: "findings" }), "the verdict line says 'pass'"],
-    ["a heading before the verdict line", message({ preface: "# Summary" }), "before the first section heading"],
-    ["another run's marker", message({ marker: commitMarker({ ...REVIEW, id: "commit_2" }, "pass") }), "names run commit_2"],
-    ["another head", message({ marker: commitMarker({ ...REVIEW, headSha: "c".repeat(40) }, "pass") }), "names head"],
-    ["another base", message({ marker: commitMarker({ ...REVIEW, baseSha: "c".repeat(40) }, "pass") }), "names base"],
-    ["an unknown verdict", message({ verdict: "clean" }), "marker verdict is clean"],
-    ["no marker", message({ marker: "" }), "found 0"],
-    ["a marker that is not last", `${message()}\nThanks!`, "the last line is not exactly the marker"],
-    ["text after the marker on its line", message().replace(/ -->$/, " --> ok"), "the last line is not exactly the marker"],
-    ["a repeated marker field", message({ marker: commitMarker(REVIEW, "pass").replace(" verdict=", ` head=${HEAD} verdict=`) }), "the marker repeats head"],
-    ["an unknown marker field", message({ marker: commitMarker(REVIEW, "pass").replace(" verdict=", " scope=all verdict=") }), "unexpected field 'scope=all'"],
-    ["an unexpected heading", message({ notes: ["None."] }).replace("## Notes", "## Summary"), "unexpected heading '## Summary'"],
-    ["an unexpected deeper heading", message().replace("## Reviewed files", "### Aside\n\n## Reviewed files"), "unexpected heading '### Aside'"],
-    ["a conflicting verdict phrase between the verdict line and the first section", message().replace("## Must-fix findings", "Verdict: findings\n\n## Must-fix findings"), "conflicting verdict"],
-    ["a bullet list smuggled in the preamble", message().replace("## Must-fix findings", "- `src/a.ts:1` — **Bug.** Fix it.\n\n## Must-fix findings"), "bullet list in preamble"],
-    ["an overly long preamble before the verdict line", message({ preface: "x".repeat(601) }), "long text in preamble"],
-    ["an overly many-lined preamble before the first section", message({ preface: "line 1\nline 2\nline 3\nline 4" }), "long text in preamble"],
-    ["an unclosed code fence", message({ notes: ["- `src/a.ts:1` — **Example.** Like this:", "  ```"] }), "an unclosed code fence"],
-    ["prose in the notes", message({ notes: ["Looks fine overall."] }), "notes"],
-    ["two markers", message({ notes: [commitMarker(REVIEW, "pass")] }), "found 2"],
-    ["a path outside the range", message({ files: [...REVIEW.files, "src/c.ts"] }), "outside the range"],
-    ["prose in the reviewed-files list", message({ files: REVIEW.files }).replace("- src/b.ts", "- src/b.ts\nAll reviewed."), "not a path bullet"],
-  ])("refuses %s", (_name, body, detail) => {
+    ["a pass that lists a must-fix", message({ mustFix: ["- `src/a.ts:1` — **Bad.** Fix it."] }), "pass verdict with 1 open", false],
+    ["a findings verdict with no must-fix", message({ verdict: "findings" }), "no open must-fix", false],
+    ["prose in the must-fix section on findings", message({ verdict: "findings", mustFix: ["Nothing serious."] }), "bullets or only 'None.'", true],
+    ["a follow-up marker on a full review", message({ marker: commitMarker({ ...REVIEW, priorReviewId: "commit_0", interdiffTree: "d".repeat(40) }, "pass") }), "names prior commit_0", false],
+    ["a verdict line that disagrees with the marker", message({ markerVerdict: "findings" }), "the verdict line says 'pass'", false],
+    ["a heading before the verdict line on pass", message({ preface: "# Summary" }), "before the first section heading", false],
+    ["another run's marker", message({ marker: commitMarker({ ...REVIEW, id: "commit_2" }, "pass") }), "names run commit_2", false],
+    ["another head", message({ marker: commitMarker({ ...REVIEW, headSha: "c".repeat(40) }, "pass") }), "names head", false],
+    ["another base", message({ marker: commitMarker({ ...REVIEW, baseSha: "c".repeat(40) }, "pass") }), "names base", false],
+    ["an unknown verdict", message({ verdict: "clean" }), "marker verdict is clean", false],
+    ["no marker", message({ marker: "" }), "found 0", false],
+    ["raw prose with no marker", "I could not read the patch file.", "found 0", false],
+    ["delayed Review incomplete line after preamble", "I checked inputs.\nReview incomplete: worktree is dirty", "found 0", false],
+    ["stray heading hiding a missing reviewed path", `SlopCop commit verdict: pass\n\n### Summary\n\n## Reviewed files\n\n- src/a.ts\n\n${commitMarker(REVIEW, "pass")}`, "unexpected heading '### Summary'", false],
+    ["a missing reviewed-files section", message().replace("## Reviewed files\n\n- src/a.ts\n- src/b.ts\n\n", ""), "reviewed-files section is missing", false],
+    ["a marker that is not last", `${message()}\nThanks!`, "the last line is not exactly the marker", true],
+    ["text after the marker on its line", message().replace(/ -->$/, " --> ok"), "the last line is not exactly the marker", false],
+    ["a repeated marker field", message({ marker: commitMarker(REVIEW, "pass").replace(" verdict=", ` head=${HEAD} verdict=`) }), "the marker repeats head", false],
+    ["an unknown marker field", message({ marker: commitMarker(REVIEW, "pass").replace(" verdict=", " scope=all verdict=") }), "unexpected field 'scope=all'", false],
+    ["an unexpected heading on pass", message({ notes: ["None."] }).replace("## Notes", "## Summary"), "unexpected heading '## Summary'", false],
+    ["an unexpected deeper heading on pass", message().replace("## Reviewed files", "### Aside\n\n## Reviewed files"), "unexpected heading '### Aside'", false],
+    ["a conflicting verdict phrase between the verdict line and the first section", message().replace("## Must-fix findings", "Verdict: findings\n\n## Must-fix findings"), "conflicting verdict", true],
+    ["blocking must-fix prose smuggled before verdict", message({ preface: "Must fix: a.ts:1 deletes user data!" }), "conflicting verdict", true],
+    ["hyphens-only verdict phrase in preamble", message({ preface: "Final verdict - findings remain" }), "conflicting verdict", true],
+    ["blocking findings prose between verdict and section", message().replace("## Must-fix findings", "Actually there is a blocking bug in a.ts; findings.\n\n## Must-fix findings"), "conflicting verdict", true],
+    ["a bullet list smuggled in the preamble", message().replace("## Must-fix findings", "- `src/a.ts:1` — **Bug.** Fix it.\n\n## Must-fix findings"), "bullet list in preamble", true],
+    ["an overly long preamble before the verdict line", message({ preface: "x".repeat(601) }), "long text in preamble", true],
+    ["an overly many-lined preamble before the first section", message({ preface: "line 1\nline 2\nline 3\nline 4" }), "long text in preamble", true],
+    ["an unclosed code fence", message({ notes: ["- `src/a.ts:1` — **Example.** Like this:", "  ```"] }), "an unclosed code fence", false],
+    ["prose in the notes", message({ notes: ["Looks fine overall."] }), "notes", true],
+    ["two markers", message({ notes: [commitMarker(REVIEW, "pass")] }), "found 2", false],
+    ["a path outside the range", message({ files: [...REVIEW.files, "src/c.ts"] }), "outside the range", true],
+    ["prose in the reviewed-files list", message({ files: REVIEW.files }).replace("- src/b.ts", "- src/b.ts\nAll reviewed."), "not a path bullet", true],
+  ])("refuses %s", (_name, body, detail, repairable) => {
     const outcome = parseCommitVerdict(body, REVIEW);
     expect(outcome.status).toBe("incomplete");
-    expect(outcome).toMatchObject({ body: body.trim(), repairable: true });
+    expect(outcome).toMatchObject({ body: body.trim(), repairable });
     expect((outcome as { detail: string }).detail).toContain(detail);
   });
 
@@ -260,7 +267,13 @@ describe("buildCommitPrompt", () => {
 
   it("explains conflict-scoped follow-ups and builds concise format repair prompts", () => {
     const TREE = "d".repeat(40);
-    const prior = { ...REVIEW, id: "commit_0", repo: "acme/widgets", branch: "b", mode: "full", status: "findings", verdict: "findings", findings: [] } as unknown as CommitReview;
+    const prior = {
+      ...REVIEW, id: "commit_0", repo: "acme/widgets", branch: "b", mode: "full", status: "findings", verdict: "findings",
+      findings: [
+        { id: "commit_0.F1", severity: "must-fix", state: "open", path: "src/a.ts", title: "A", text: "Fix A", raisedIn: "commit_0" },
+        { id: "commit_0.F2", severity: "must-fix", state: "open", path: "src/b.ts", title: "B", text: "Fix B", raisedIn: "commit_0" },
+      ],
+    } as unknown as CommitReview;
     const review = {
       ...REVIEW, repo: "acme/widgets", branch: "b", mode: "follow-up", priorReviewId: "commit_0",
       interdiffTree: TREE, files: ["src/a.ts", "src/b.ts"],
@@ -276,11 +289,14 @@ describe("buildCommitPrompt", () => {
     expect(prompt).toContain("merge-tree --write-tree --name-only --no-messages");
     expect(prompt).toContain("must exit 1 (expected conflict)");
     expect(prompt).toContain("Conflicted reverted to");
-    const repair = buildFormatRepairPrompt(review, prior, "unreadable verdict: notes");
+    const repair = buildFormatRepairPrompt(review, prior, "unreadable verdict: notes", "findings");
     expect(repair).toContain("unreadable verdict: notes");
     expect(repair).toContain("list only the exact paths you already reviewed");
+    expect(repair).toContain("- commit_0.F1 — resolved|open");
+    expect(repair).toContain("- commit_0.F2 — resolved|open");
+    expect(repair).toContain("Preserve your `findings` verdict");
     expect(repair).not.toContain("- src/a.ts");
-    expect(repair).toContain(commitMarker(review, "pass"));
+    expect(repair).toContain(commitMarker(review, "findings"));
   });
 });
 
@@ -297,11 +313,11 @@ describe("commitReviewStore extensions", () => {
       mode: "full", priorReviewId: null, interdiffTree: null, scopeNote: null, files: ["src/a.ts"],
       diffDelivery: "attached", status: "running", verdict: null, findings: [], body: null, detail: null,
       threadId: "thr_1", provider: "codex", model: "gpt-test", modelSource: "requested",
-      repairAttempted: false, startedAt: now, finishedAt: null,
+      repairAttempted: false, repairMinVerdict: null, repairRequestedAt: null, startedAt: now, finishedAt: null,
     });
-    expect(store.claimRepair("commit_exact")).toBe(true);
-    expect(store.claimRepair("commit_exact")).toBe(false);
-    expect(store.get("commit_exact")?.repairAttempted).toBe(true);
+    expect(store.claimRepair("commit_exact", "findings", 12345)).toBe(true);
+    expect(store.claimRepair("commit_exact", "findings", 99999)).toBe(false);
+    expect(store.get("commit_exact")).toMatchObject({ repairAttempted: true, repairMinVerdict: "findings", repairRequestedAt: 12345 });
     expect(store.findExactVerdict("rule_1", "acme/widgets", policy, BASE, HEAD)).toBeNull();
     store.finish("commit_exact", { status: "pass", body: "ok", findings: [] }, { provider: "codex", model: "gpt-test", modelSource: "requested" });
     expect(store.claimRepair("commit_exact")).toBe(false);

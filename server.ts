@@ -2156,11 +2156,12 @@ export default async function plugin(bb: BbPluginApi) {
     finalMessage: string | null,
     noVerdict: string | null,
     recoverLiveOutput = false,
+    fromSweep = false,
   ): Promise<void> {
     const inProgress = finalizing.get(threadId);
     const commit = commitReviews.findByThread(threadId);
     if (inProgress !== undefined) {
-      if (commit !== null && commit.status === "running") {
+      if (!fromSweep && commit !== null && commit.status === "running" && commit.repairAttempted) {
         queuedCommitFinish.set(threadId, { finalMessage, noVerdict });
       }
       return inProgress;
@@ -2526,7 +2527,6 @@ export default async function plugin(bb: BbPluginApi) {
   const commitKeysStarting = new Set<string>();
   /** Grace window after dispatching a format-repair turn so a sweep does not fail before turn 2 starts. */
   const REPAIR_SWEEP_GRACE_MS = 15_000;
-  const repairGraceUntil = new Map<string, number>();
 
   /** The provider and model that actually ran the review, as far as BB records them. */
   async function commitReviewer(review: CommitReview): Promise<{
@@ -2584,16 +2584,29 @@ export default async function plugin(bb: BbPluginApi) {
         : parseCommitVerdict(finalMessage, review, prior === null ? [] : openMustFix(prior));
 
     if (
+      review.repairAttempted &&
+      review.repairMinVerdict === "findings" &&
+      outcome.status === "pass"
+    ) {
+      outcome = {
+        status: "incomplete",
+        detail: "format repair cannot downgrade a findings verdict to pass",
+        body: outcome.body,
+        repairable: false,
+      };
+    }
+
+    if (
       outcome.status === "incomplete" &&
       outcome.repairable === true &&
+      outcome.repairVerdict !== undefined &&
       noVerdict === null &&
       !review.repairAttempted &&
       review.threadId !== null &&
-      commitReviews.claimRepair(review.id)
+      commitReviews.claimRepair(review.id, outcome.repairVerdict, Date.now())
     ) {
-      repairGraceUntil.set(review.id, Date.now() + REPAIR_SWEEP_GRACE_MS);
       try {
-        const repairPrompt = buildFormatRepairPrompt(review, prior, outcome.detail);
+        const repairPrompt = buildFormatRepairPrompt(review, prior, outcome.detail, outcome.repairVerdict);
         await waitForWork(() => bb.sdk.threads.send({
           threadId: review.threadId!,
           mode: "queue-if-active",
@@ -2605,13 +2618,11 @@ export default async function plugin(bb: BbPluginApi) {
         );
         const current = commitReviews.get(review.id);
         if (current !== null && current.status !== "running") {
-          repairGraceUntil.delete(review.id);
           await cleanUpCommitThread(review.threadId, true);
         }
         return;
       } catch (error) {
         watcherSignal?.throwIfAborted();
-        repairGraceUntil.delete(review.id);
         const reason = error instanceof Error ? error.message : String(error);
         bb.log.warn(`commit review ${review.id} format repair send failed: ${reason}`);
         outcome = {
@@ -2622,7 +2633,6 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
 
-    repairGraceUntil.delete(review.id);
     // Reviewer metadata is best effort; it never holds back the verdict.
     let reviewer: CommitReviewer = { provider: null, model: null, modelSource: null };
     try {
@@ -2687,41 +2697,52 @@ export default async function plugin(bb: BbPluginApi) {
     await verifyCommitBranch(ghRequest, { repo: rule.repo, headSha: target.headSha, branch: target.branch });
     // A verdict carries, or is followed up, only under the prompt and agent it was given under.
     const policy = commitPolicy(rule);
-    const exact = commitReviews.findExactVerdict(rule.id, rule.repo, policy, target.baseSha, target.headSha);
-    if (exact !== null) {
-      const carried: CommitReview = {
-        id: newId("commit"),
-        ruleId: rule.id,
-        ruleName: rule.name,
-        repo: rule.repo,
-        ...target,
-        policy,
-        mode: "carried",
-        priorReviewId: exact.id,
-        interdiffTree: null,
-        scopeNote: `carried from ${exact.id}: exact match on base ${exact.baseSha} and head ${exact.headSha} (${exact.changeKey})`,
-        files: [],
-        diffDelivery: null,
-        status: exact.status,
-        verdict: exact.verdict,
-        findings: openMustFix(exact),
-        body: exact.body,
-        detail: null,
-        threadId: null,
-        provider: exact.provider,
-        model: exact.model,
-        modelSource: exact.modelSource,
-        repairAttempted: false,
-        startedAt: Date.now(),
-        finishedAt: Date.now(),
-      };
-      commitReviews.insert(carried);
-      announce();
-      bb.log.info(`commit review ${carried.id} carried ${exact.id} (${carried.status}) via exact SHA dedupe onto ${target.changeKey}@${target.headSha.slice(0, 12)}`);
-      return carried;
-    }
     const latest = commitReviews.latestVerdict(rule.id, target.changeKey, policy);
     const prior = latest !== null && latest.repo === rule.repo ? latest : null;
+    const priorOpen = prior === null ? [] : openMustFix(prior);
+    const exact = commitReviews.findExactVerdict(rule.id, rule.repo, policy, target.baseSha, target.headSha);
+    if (exact !== null) {
+      const exactSettledIds = new Set(exact.findings.map(finding => finding.id));
+      const allPriorOpenSettled = priorOpen.length === 0 || (
+        prior !== null &&
+        (exact.id === prior.id || exact.startedAt > prior.startedAt) &&
+        priorOpen.every(finding => exactSettledIds.has(finding.id))
+      );
+      if (allPriorOpenSettled) {
+        const carried: CommitReview = {
+          id: newId("commit"),
+          ruleId: rule.id,
+          ruleName: rule.name,
+          repo: rule.repo,
+          ...target,
+          policy,
+          mode: "carried",
+          priorReviewId: exact.id,
+          interdiffTree: null,
+          scopeNote: `carried from ${exact.id}: exact match on base ${exact.baseSha} and head ${exact.headSha} (${exact.changeKey})`,
+          files: [],
+          diffDelivery: null,
+          status: exact.status,
+          verdict: exact.verdict,
+          findings: openMustFix(exact),
+          body: exact.body,
+          detail: null,
+          threadId: null,
+          provider: exact.provider,
+          model: exact.model,
+          modelSource: exact.modelSource,
+          repairAttempted: false,
+          repairMinVerdict: null,
+          repairRequestedAt: null,
+          startedAt: Date.now(),
+          finishedAt: Date.now(),
+        };
+        commitReviews.insert(carried);
+        announce();
+        bb.log.info(`commit review ${carried.id} carried ${exact.id} (${carried.status}) via exact SHA dedupe onto ${target.changeKey}@${target.headSha.slice(0, 12)}`);
+        return carried;
+      }
+    }
     const source = await commitReviewSource(request);
     let prepared: CommitPreparation;
     try {
@@ -2768,6 +2789,8 @@ export default async function plugin(bb: BbPluginApi) {
       model: request.model,
       modelSource: "requested",
       repairAttempted: false,
+      repairMinVerdict: null,
+      repairRequestedAt: null,
       startedAt: Date.now(),
       finishedAt: null,
     };
@@ -2871,7 +2894,6 @@ export default async function plugin(bb: BbPluginApi) {
     });
     const current = commitReviews.get(review.id)!;
     if (!won) throw new Error(`commit review ${review.id} already finished: ${current.status}`);
-    repairGraceUntil.delete(review.id);
     announce();
     if (current.threadId !== null) await cleanUpCommitThread(current.threadId, true);
     else if (!commitStarting.has(review.id)) {
@@ -2934,13 +2956,9 @@ export default async function plugin(bb: BbPluginApi) {
             continue;
           }
         }
-        const graceUntil = repairGraceUntil.get(review.id);
-        if (graceUntil !== undefined) {
-          if (Date.now() < graceUntil) {
-            commitReadFailures.delete(review.id);
-            continue;
-          }
-          repairGraceUntil.delete(review.id);
+        if (review.repairRequestedAt != null && Date.now() - review.repairRequestedAt < REPAIR_SWEEP_GRACE_MS) {
+          commitReadFailures.delete(review.id);
+          continue;
         }
         if (finalizing.has(threadId)) {
           commitReadFailures.delete(review.id);
@@ -2961,11 +2979,29 @@ export default async function plugin(bb: BbPluginApi) {
         if (outcome.kind === "finished") {
           // The failure count resets only once the output was read too.
           const output = (await waitForWork(() => bb.sdk.threads.output({ threadId: threadId! }))).output;
-          await finishRun(threadId, output, null);
+          const fresh = commitReviews.get(review.id);
+          if (
+            fresh === null ||
+            fresh.status !== "running" ||
+            finalizing.has(threadId) ||
+            (fresh.repairRequestedAt != null && Date.now() - fresh.repairRequestedAt < REPAIR_SWEEP_GRACE_MS)
+          ) {
+            continue;
+          }
+          await finishRun(threadId, output, null, false, true);
           continue;
         }
         if (thread.status === "error" && (await retryQueuedFor(threadId))) continue;
-        await finishRun(threadId, null, outcome.reason ?? (await describeThreadFailure(threadId, null)));
+        const fresh = commitReviews.get(review.id);
+        if (
+          fresh === null ||
+          fresh.status !== "running" ||
+          finalizing.has(threadId) ||
+          (fresh.repairRequestedAt != null && Date.now() - fresh.repairRequestedAt < REPAIR_SWEEP_GRACE_MS)
+        ) {
+          continue;
+        }
+        await finishRun(threadId, null, outcome.reason ?? (await describeThreadFailure(threadId, null)), false, true);
       } catch (error) {
         watcherSignal?.throwIfAborted();
         const message = error instanceof Error ? error.message : String(error);

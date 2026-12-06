@@ -373,9 +373,15 @@ describe("prepareCommitReview against an earlier candidate", () => {
         files: ["a.txt"],
         conflictedFiles: ["a.txt"],
         revertedConflictedFiles: ["a.txt"],
-        lines: 0,
+        lines: 2,
         patchBase64: null,
       },
+    });
+    // Massive (>maxLines) reverted conflict must fall back to full rather than bypassing the cap.
+    const big1 = commit(b1, { "a.txt": lines(650, "big"), "b1.ts": "x1\n", "b2.ts": "x2\n", "b3.ts": "x3\n", "b4.ts": "x4\n" });
+    expect(await prepare(checkout, { head: h2, base: b2, prior: { head: big1, base: b1 } }, 600, 0.4)).toMatchObject({
+      kind: "ready",
+      follow: { kind: "full", reason: "large_fix" },
     });
   });
 
@@ -416,11 +422,11 @@ describe("prepareCommitReview against an earlier candidate", () => {
       kind: "ready", follow: { kind: "fix" },
     });
 
-    // 250 lines across 7 of 15 branch files = 46.7% > 40% -> full (large_fix)
+    // >40% boundary (7 of 15 = 46.7%) formats ratio with one decimal place -> full (large_fix)
     const sevenUpdates = Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`src/f${i}.ts`, lines(36)]));
     const hOverRatio = commit(h1, sevenUpdates);
     expect(await prepare(checkout, { head: hOverRatio, base: b1, prior: { head: h1, base: b1 } }, 600, 0.4)).toMatchObject({
-      kind: "ready", follow: { kind: "full", reason: "large_fix" },
+      kind: "ready", follow: { kind: "full", reason: "large_fix", detail: expect.stringContaining("46.7%, max 40%") },
     });
 
     // >600 lines across 2 of 15 branch files (13.3%) -> full (large_fix)

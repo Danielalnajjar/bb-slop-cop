@@ -241,7 +241,7 @@ export async function prepareCommitReview(
           return full("unlisted_path", "a path in the conflict-scoped fix cannot be listed verbatim");
         }
         if (exceedsFileRatio(scopedFiles.length, branchFilesCount, maxFileRatio)) {
-          const pct = Math.round((scopedFiles.length / branchFilesCount) * 100);
+          const pct = ((scopedFiles.length / branchFilesCount) * 100).toFixed(1);
           const maxPct = Math.round(maxFileRatio * 100);
           return full(
             "base_conflict",
@@ -256,7 +256,7 @@ export async function prepareCommitReview(
         if (conflictLines === "binary" || fixLines === "binary" || revertedLines === "binary") {
           return full("binary_fix", "the conflict-scoped fix changes a binary file");
         }
-        const lines = conflictLines + fixLines;
+        const lines = conflictLines + fixLines + revertedLines;
         if (lines > input.maxLines) {
           return full("large_fix", `the conflict-scoped fix changes ${lines} non-test lines, more than ${input.maxLines}`);
         }
@@ -289,7 +289,7 @@ export async function prepareCommitReview(
       if (files.length === 0) return full("git_error", `trees ${tree} and ${head} differ but list no paths`);
       if (files.some(unlistablePath)) return full("unlisted_path", "a path in the fix cannot be listed verbatim");
       if (lines > LEGACY_FOLLOW_UP_MAX_LINES && exceedsFileRatio(files.length, branchFilesCount, maxFileRatio)) {
-        const pct = Math.round((files.length / branchFilesCount) * 100);
+        const pct = ((files.length / branchFilesCount) * 100).toFixed(1);
         const maxPct = Math.round(maxFileRatio * 100);
         return full(
           "large_fix",

@@ -475,9 +475,9 @@ belong to the review and its patch.
 
 When a review has an earlier verdict, its marker names the prior review.
 An incremental follow-up also names the replay tree, which the reviewer must
-reproduce. On clean merges, changes that interact between the earlier change and
-new base commits are not reviewed again; SlopCop's incremental PR reviews have
-the same limit.
+reproduce. In incremental follow-ups (clean or conflict-scoped), cleanly merged
+files outside the follow-up scope are not re-audited for interactions with new
+base commits; SlopCop's incremental PR reviews have the same limit.
 
 ### Result
 
@@ -487,8 +487,8 @@ requires the worktree to be at `--head` and clean, requires
 (the range, clean fix, or conflict-scoped union), and replaces posting with a
 result contract. The final message must contain:
 
-- `SlopCop commit verdict: pass|findings` before the first section (harmless
-  plain-text preamble or whitespace around it is tolerated);
+- `SlopCop commit verdict: pass|findings` before the first section (harmless,
+  bounded plain-text preamble or whitespace around it is tolerated);
 - when there is a prior review, `## Earlier findings`;
 - `## Must-fix findings` (bullets, or only `None.`);
 - optional `## Notes` (bullets, or only `None.`);
@@ -496,12 +496,14 @@ result contract. The final message must contain:
 - a last line that is exactly
   `<!-- slopcop-commit:run=… head=… base=… [prior=…] [tree=…] verdict=… -->`.
 
-Any unexpected heading outside a code fence, conflicting verdict text in a
-preamble, an unclosed fence, prose where bullets are required, a repeated or
-unknown marker field, or text after the marker fails strict parsing; SlopCop
-sends at most one short format-repair turn on the same thread before recording
-the review as `incomplete` (`Review incomplete:` and thread errors fail closed
-immediately without repair).
+Any unexpected heading outside a code fence, conflicting verdict or blocking
+language in a preamble, an unclosed fence, prose where bullets are required, a
+repeated or unknown marker field, or text after the marker fails strict
+parsing. Only when the completed response already carries a valid matching
+marker, consistent verdict, no `Review incomplete:`, and full `## Reviewed files`
+coverage does SlopCop send at most one short format-repair turn on the same
+thread (locking any `findings` verdict so repair cannot downgrade it to `pass`)
+before recording `incomplete`.
 
 `show --json` reports `status`: `running`, `pass`, `findings` or
 `incomplete`. `verdict` is `pass` or `findings` only when all of these hold:
