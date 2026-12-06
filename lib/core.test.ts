@@ -831,7 +831,7 @@ describe("the summary SlopCop posts", () => {
     });
 
   it("takes the final message when it carries this rule's summary marker", () => {
-    expect(post(marked("summary"))).toEqual({ body: marked("summary"), hasOffDiffFindings: false, appended: 0 });
+    expect(post(marked("summary"))).toEqual({ body: marked("summary"), hasOffDiffFindings: false, hasPreExistingFindings: false, appended: 0 });
   });
 
   it("stamps the canonical marker over a mistyped run id or sha", () => {
@@ -877,6 +877,7 @@ describe("the summary SlopCop posts", () => {
         fields,
       ),
       hasOffDiffFindings: true,
+      hasPreExistingFindings: false,
       appended: 0,
     });
   });
@@ -1197,7 +1198,7 @@ describe("follow-up notes filtering", () => {
       "```",
       "",
       "### Resolved since the last review",
-      "- `old.ts:3`: fixed.",
+      `- \`old.ts:3\` — **Preserve old behavior.** Fixed at \`${sha}:old.ts:3\`.`,
       "",
       "**Follow-up notes**",
       "- `ui.ts:10`: tweak label.",
@@ -1218,6 +1219,7 @@ describe("follow-up notes filtering", () => {
       runId: "run_1",
       sha,
       finalMessage: body,
+      carried: [{ path: "old.ts", line: 3, title: "Preserve old behavior", text: "- `old.ts:3` — **Preserve old behavior.**" }],
       isFollowUp: true,
     });
     expect(result?.hasOffDiffFindings).toBe(true);
@@ -1302,7 +1304,7 @@ describe("follow-up notes filtering", () => {
       "- `billing.ts:40`: real off-diff bug.",
       "",
       "### Resolved since the last review",
-      "- `old.ts:3`: fixed.",
+      `- \`old.ts:3\` — **Preserve old behavior.** Fixed at \`${sha}:old.ts:3\`.`,
       "",
       marker,
     ].join("\n");
@@ -1311,6 +1313,7 @@ describe("follow-up notes filtering", () => {
       runId: "run_1",
       sha,
       finalMessage: body,
+      carried: [{ path: "old.ts", line: 3, title: "Preserve old behavior", text: "- `old.ts:3` — **Preserve old behavior.**" }],
       isFollowUp: true,
     });
     expect(result?.hasOffDiffFindings).toBe(true);

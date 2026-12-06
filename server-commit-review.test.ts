@@ -728,7 +728,7 @@ describe("later candidates for the same change", () => {
       expect(prompt).toContain(`merge-tree --write-tree --no-messages --merge-base ${BASE} ${BASE} ${HEAD}`);
       expect(prompt).toContain(`Previous verified head: ${HEAD}`);
 
-      await t.idle(verdict(follow.id, "pass", ["src/a.ts"], { prior: priorId, head: HEAD_2, earlier: [`- ${priorId}.F1 — resolved — charges once`] }));
+      await t.idle(verdict(follow.id, "pass", ["src/a.ts"], { prior: priorId, head: HEAD_2, earlier: [`- ${priorId}.F1 — resolved — charges once at \`${HEAD_2}:src/a.ts:1\``] }));
       expect(await t.show(follow.id)).toMatchObject({
         status: "pass", openMustFix: [],
         findings: [{ id: `${priorId}.F1`, state: "resolved", raisedIn: priorId }],

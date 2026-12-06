@@ -14,6 +14,7 @@
 import { createHash } from "node:crypto";
 import type { Database } from "./db";
 import { COMMIT_DIFF_OPTIONS, REVIEW_GIT_OPTIONS } from "./review-delta";
+import { citesLineAt, hasNonBlockingBaselineEvidence } from "./carry";
 import { incompleteReviewReason } from "./verify";
 import type { GhClient } from "./gh";
 import type { Rule } from "./types";
@@ -439,6 +440,8 @@ ${earlier.length === 0 ? "None." : earlier.map(formatPriorFinding).join("\n")}`
     ? `- Under \`${EARLIER_FINDINGS_HEADING}\`, list every earlier must-fix finding above,
   once each, as \`- <id> — resolved — <what fixed it>\` or \`- <id> — open — <why>\`.
   A finding is resolved only if the code at ${head} no longer has the problem.
+  Cite \`${head}:path:line\` and explain what removed the fault. An author reply
+  is not proof.
   With no earlier findings, write only \`None.\`
 - Under \`${MUST_FIX_HEADING}\`, list only additional must-fix problems ${followUp ? "introduced by the fix" : "in the full range"}.
 `
@@ -459,7 +462,7 @@ range in \`${repo}\`. There is no pull request.
 ## THE CANDIDATE
 
 - Repo: ${repo}
-- Base SHA: ${base}
+- Pinned merge-base SHA for attribution: ${base} (not the incremental replay tree)
 - Head SHA: ${head}
 - Branch: ${branch} (it pointed at the head when this review started)
 
@@ -531,7 +534,10 @@ ${earlierRule}- Give each must-fix finding one bullet: a repo-relative \`path:li
   only \`None.\`
 - \`${NOTES_HEADING}\` is optional. It holds findings below the must-fix bar,
   including any follow-up notes the rule asks for; they never make the verdict
-  \`findings\`.
+  \`findings\`. Put non-blocking findings the rule labels Pre-existing here,
+  titled \`**Pre-existing (none): Title.**\` with a \`${base}:path:line\` citation.
+  For sensitive classes use \`**Pre-existing (CLASS): Title.**\` under
+  \`${MUST_FIX_HEADING}\`.
 - Under \`${REVIEWED_FILES_HEADING}\`, list every path ${conflictScoped ? "named in the scoped list above" : `\`${nameOnly}\`\n  prints`}, one bullet each, verbatim, and no other path. List a path only after
   you have reviewed its changes.
 - The marker is the last line.`;
@@ -947,6 +953,9 @@ export function parseCommitVerdict(
       const finding = byId.get(match[1]!);
       if (finding === undefined) return incomplete(`the earlier-findings section names unknown finding ${match[1]}`);
       if (settled.has(finding.id)) return incomplete(`earlier finding ${finding.id} is listed twice`);
+      if (match[2]!.toLowerCase() === "resolved" && !citesLineAt(match[3]!, review.headSha)) {
+        return incomplete(`earlier finding ${finding.id} has no new-head line citation`, true);
+      }
       settled.add(finding.id);
       findings.push({ ...finding, state: match[2]!.toLowerCase() as CommitFinding["state"] });
     }
@@ -966,8 +975,11 @@ export function parseCommitVerdict(
   if (notes !== "missing") {
     const noteBullets = readBullets(notes);
     if (noteBullets === "invalid") return incomplete("the notes section must be bullets or only 'None.'");
-    (noteBullets === "none" ? [] : noteBullets)
-      .forEach((text, index) => findings.push(toFinding(text, `${review.id}.N${index + 1}`, "note", review.id)));
+    const listedNotes = noteBullets === "none" ? [] : noteBullets;
+    if (listedNotes.some(text => /\*\*Pre-existing\b/i.test(text) && !hasNonBlockingBaselineEvidence(text, review.baseSha))) {
+      return incomplete("a non-blocking Pre-existing finding needs class none and a pinned merge-base line citation", true);
+    }
+    listedNotes.forEach((text, index) => findings.push(toFinding(text, `${review.id}.N${index + 1}`, "note", review.id)));
   }
 
   const open = openMustFix({ findings }).length;

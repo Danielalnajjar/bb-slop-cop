@@ -15,12 +15,13 @@ import {
   markerBelongsToRule,
   matchFenceOpen,
   OFF_DIFF_FINDINGS_HEADING,
+  PRE_EXISTING_FINDINGS_HEADING,
   parseMarker,
   RESOLVED_FINDINGS_HEADING,
   restampMarker,
   type FenceState,
 } from "./marker";
-import { CARRIED_SUFFIX, findingKey, findSection, summaryFindings, type CarriedFinding } from "./carry";
+import { CARRIED_SUFFIX, citesLineAt, findingKey, findSection, hasNonBlockingBaselineEvidence, summaryFindings, type CarriedFinding } from "./carry";
 import type { GhClient, GhComment } from "./gh";
 import type { CommentKind, RunComment, RunStatus } from "./types";
 
@@ -277,6 +278,7 @@ export function stripFollowUpNotes(
       if (
         trimmed === OFF_DIFF_FINDINGS_HEADING ||
         trimmed === RESOLVED_FINDINGS_HEADING ||
+        trimmed === PRE_EXISTING_FINDINGS_HEADING ||
         endsByHeading
       ) {
         skippingNotes = false;
@@ -329,10 +331,11 @@ export function summaryToPost(options: {
   rule: string;
   runId: string;
   sha: string;
+  baseSha?: string | null;
   finalMessage: string | null;
   carried?: CarriedFinding[];
   isFollowUp?: boolean;
-}): { body: string; hasOffDiffFindings: boolean; appended: number } | null {
+}): { body: string; hasOffDiffFindings: boolean; hasPreExistingFindings: boolean; appended: number } | null {
   if (incompleteReviewReason(options.finalMessage) !== null) return null;
   const carried = options.carried ?? [];
   const body = (options.finalMessage ?? "").trim();
@@ -352,6 +355,7 @@ export function summaryToPost(options: {
         canonicalMarker,
       ),
       hasOffDiffFindings: true,
+      hasPreExistingFindings: false,
       appended: carried.length,
     };
   }
@@ -360,12 +364,49 @@ export function summaryToPost(options: {
   const filteredLines = options.isFollowUp === true
     ? stripFollowUpNotes(rawLines, markerText, options.rule, carried.length > 0)
     : rawLines;
+  const evidencedLines = keepVerifiedResolutions(filteredLines, markerText, options.sha, carried);
+  const classifiedLines = classifyBaselineFindings(evidencedLines, markerText, options.baseSha);
   const { lines, appended } = appendUnaccounted(
-    filteredLines,
+    classifiedLines,
     markerText,
     carried,
   );
-  return { ...normalizeSummary(lines, options.rule, markerText), appended };
+  const markerLine = lines.findIndex(line => line.includes(markerText));
+  const hasPreExistingFindings = (findSection(lines, PRE_EXISTING_FINDINGS_HEADING, markerLine)?.items.length ?? 0) > 0;
+  return { ...normalizeSummary(lines, options.rule, markerText), hasPreExistingFindings, appended };
+}
+
+/** Do not let a sensitive or unevidenced finding become non-blocking by its heading. */
+function classifyBaselineFindings(lines: string[], markerText: string, base: string | null | undefined): string[] {
+  const marker = lines.findIndex(line => line.includes(markerText));
+  const section = findSection(lines, PRE_EXISTING_FINDINGS_HEADING, marker);
+  if (section === null) return lines;
+  const invalid = section.items.filter(item => !hasNonBlockingBaselineEvidence(item.text, base));
+  if (invalid.length === 0) return lines;
+  const invalidSet = new Set(invalid);
+  const valid = section.items.filter(item => !invalidSet.has(item));
+  const replacement = valid.length === 0 ? [] : [PRE_EXISTING_FINDINGS_HEADING, "", ...valid.map(item => item.text)];
+  const next = [...lines.slice(0, section.heading), ...replacement, ...lines.slice(section.end)];
+  const open = findSection(next, OFF_DIFF_FINDINGS_HEADING, next.findIndex(line => line.includes(markerText)));
+  if (open === null) next.splice(section.heading, 0, OFF_DIFF_FINDINGS_HEADING, "", ...invalid.map(item => item.text), "");
+  else next.splice(open.end, 0, ...invalid.map(item => item.text));
+  return next;
+}
+
+function keepVerifiedResolutions(
+  lines: string[],
+  markerText: string,
+  head: string,
+  carried: CarriedFinding[],
+): string[] {
+  const section = findSection(lines, RESOLVED_FINDINGS_HEADING, lines.findIndex(line => line.includes(markerText)));
+  if (section === null) return lines;
+  const known = new Set(carried.map(findingKey));
+  const verified = section.items.filter(item => known.has(findingKey(item)) && citesLineAt(item.text, head));
+  const replacement = verified.length === 0
+    ? []
+    : [RESOLVED_FINDINGS_HEADING, "", ...verified.map(item => item.text)];
+  return [...lines.slice(0, section.heading), ...replacement, ...lines.slice(section.end)];
 }
 
 function withCarriedSuffix(finding: CarriedFinding): string {

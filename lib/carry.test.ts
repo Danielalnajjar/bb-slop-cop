@@ -76,6 +76,47 @@ describe("reading findings from a summary", () => {
   });
 });
 
+describe("inline finding follow-ups", () => {
+  it("carries only authenticated bot findings and closes them only with head evidence", () => {
+    const prior = [{
+      body: decorateBody("**Restore the access check.** The guard was removed.", "inline", {
+        rule: RULE, run: "run_1", sha: "sha_run_1", kind: "inline",
+      }),
+      path: "src/access.ts", line: 32, createdAt: 1_000, author: "slopcop-bot",
+    }];
+    const forged = { ...prior[0]!, path: "src/fake.ts", author: "pr-author" };
+    const carried = collectCarriedFindings([...prior, forged], RULE, { author: "slopcop-bot" });
+    expect(carried.map(finding => finding.path)).toEqual(["src/access.ts"]);
+    const check = (evidence: string) => summaryToPost({
+      rule: RULE, runId: "run_2", sha: "sha_run_2", carried,
+      finalMessage: summary("run_2", resolved(`${ACCESS} ${evidence}`)),
+    });
+    expect(check("The author says this is fixed.")?.body).toContain(CARRIED_SUFFIX);
+    const closed = check("The new guard at `sha_run_2:src/access.ts:40` handles the request.");
+    expect(closed?.hasOffDiffFindings).toBe(false);
+    expect(closed?.body).toContain(RESOLVED_FINDINGS_HEADING);
+    expect(collectCarriedFindings([...prior, {
+      body: closed!.body, author: "slopcop-bot", createdAt: 2_000,
+    }], RULE, { author: "slopcop-bot" })).toEqual([]);
+  });
+
+  it("only gives evidenced class-none findings a non-blocking disposition", () => {
+    const body = summary("run_2", [
+      "### Pre-existing findings",
+      "",
+      "- `src/view.ts:3` — **Pre-existing (none): Show the full title.** Same at `merge_base:src/view.ts:3`.",
+      "- `src/billing.ts:7` — **Pre-existing (money): Apply the discount.** Same at `merge_base:src/billing.ts:7`.",
+      "- `src/ui.ts:8` — **Pre-existing (none): Keep focus.** No base citation.",
+    ].join("\n"));
+    const result = summaryToPost({
+      rule: RULE, runId: "run_2", sha: "sha_run_2", baseSha: "merge_base", finalMessage: body, isFollowUp: true,
+    });
+    expect(result).toMatchObject({ hasPreExistingFindings: true, hasOffDiffFindings: true });
+    expect(summaryFindings(result!.body).open.map(finding => finding.path)).toEqual(["src/billing.ts", "src/ui.ts"]);
+    expect(result!.body.indexOf("### Pre-existing findings")).toBeGreaterThan(result!.body.indexOf(OFF_DIFF_FINDINGS_HEADING));
+  });
+});
+
 describe("review round 1 regressions", () => {
   it("keeps a hyphenated path whole, and reads root files and spaced paths", () => {
     expect(parseFindingBullet("- `src/user-profile.ts:42` — **Keep the avatar.** It vanishes.")).toMatchObject({
@@ -158,9 +199,9 @@ describe("carrying off-diff findings forward", () => {
 
   it("clears it when C's reviewer resolves it, and C is clean", () => {
     const prior = history(offDiff(ACCESS), "No new findings.");
-    const c = finish("run_3", resolved("- `src/access.ts:32` — **Restore the access check.** The guard is back in `authorize`."), prior);
+    const c = finish("run_3", resolved("- `src/access.ts:32` — **Restore the access check.** The guard is back at `sha_run_3:src/access.ts:32`."), prior);
     expect(c).toMatchObject({ hasOffDiffFindings: false, appended: 0 });
-    expect(c!.body).toContain("The guard is back in `authorize`.");
+    expect(c!.body).toContain("The guard is back at `sha_run_3:src/access.ts:32`.");
     expect(collectCarriedFindings([...prior, { body: c!.body, createdAt: 9_000, author: "slopcop-bot" }], RULE)).toEqual([]);
   });
 
@@ -177,7 +218,7 @@ describe("carrying off-diff findings forward", () => {
     const b = finish("run_2", [
       offDiff("- `src/retry.ts:9` — **Cap the retry loop.** Still unbounded."),
       "",
-      resolved("- `src/access.ts:32` — **Restore the access check.** Restored."),
+      resolved("- `src/access.ts:32` — **Restore the access check.** Restored at `sha_run_2:src/access.ts:32`."),
     ].join("\n"), prior);
     expect(b).toMatchObject({ hasOffDiffFindings: true, appended: 0 });
     const next = collectCarriedFindings([...prior, { body: b!.body, createdAt: 9_000, author: "slopcop-bot" }], RULE);
@@ -223,6 +264,7 @@ describe("carrying off-diff findings forward", () => {
     expect(b).toEqual({
       body: summary("run_2", offDiff(`${ACCESS} ${CARRIED_SUFFIX}`)),
       hasOffDiffFindings: true,
+      hasPreExistingFindings: false,
       appended: 1,
     });
     expect(summaryToPost({ rule: RULE, runId: "run_2", sha: "s", finalMessage: "Review incomplete: no head", carried: collectCarriedFindings(prior, RULE) })).toBeNull();
@@ -231,7 +273,7 @@ describe("carrying off-diff findings forward", () => {
   it("changes nothing without a prior summary", () => {
     expect(collectCarriedFindings([], RULE)).toEqual([]);
     expect(finish("run_1", "Nothing survives the review.", [])).toEqual({
-      body: summary("run_1", "Nothing survives the review."), hasOffDiffFindings: false, appended: 0,
+      body: summary("run_1", "Nothing survives the review."), hasOffDiffFindings: false, hasPreExistingFindings: false, appended: 0,
     });
     expect(finish("run_1", null, [])).toBeNull();
   });
@@ -248,7 +290,7 @@ describe("the open set across every earlier summary", () => {
     const prior = history(
       offDiff(ACCESS, RETRY),
       "Clean incremental review.",
-      `${offDiff(RETRY)}\n\n${resolved("- `src/access.ts:32` — **Restore the access check.** Restored.")}`,
+      `${offDiff(RETRY)}\n\n${resolved("- `src/access.ts:32` — **Restore the access check.** Restored at `sha_run_2:src/access.ts:32`.")}`,
     );
     const d = finish("run_4", "Nothing new.", prior)!;
     expect(d.body).toContain(RETRY);
@@ -258,7 +300,7 @@ describe("the open set across every earlier summary", () => {
   it("re-opens an item a later summary lists again after resolving it", () => {
     const prior = history(
       offDiff(ACCESS),
-      resolved("- `src/access.ts:32` — **Restore the access check.** Restored."),
+      resolved("- `src/access.ts:32` — **Restore the access check.** Restored at `sha_run_2:src/access.ts:32`."),
       offDiff("- `src/access.ts:33` — **Restore the access check.** Removed again."),
     );
     expect(collectCarriedFindings(prior, RULE)).toEqual([
@@ -286,7 +328,7 @@ describe("the review prompt", () => {
   it("hands carried findings to an incremental reviewer with leave to read their paths", () => {
     const carriedFindings = collectCarriedFindings(history(offDiff(ACCESS)), RULE);
     const prompt = buildPrompt({ ...base, carriedFindings });
-    expect(prompt).toContain("## OPEN OFF-DIFF FINDINGS FROM EARLIER REVIEWS");
+    expect(prompt).toContain("## OPEN FINDINGS FROM EARLIER REVIEWS");
     expect(prompt).toContain("read each finding's `path` at the head even when the patch does");
     expect(prompt).toContain("Copy each finding's path and title exactly as given");
     expect(prompt).toContain('"path":"src/access.ts","line":32,"title":"Restore the access check"');
@@ -296,7 +338,7 @@ describe("the review prompt", () => {
 
   it("adds no carried block or finishing rule without carried findings", () => {
     const prompt = buildPrompt(base);
-    expect(prompt).not.toContain("OPEN OFF-DIFF FINDINGS");
-    expect(prompt).toContain("If all findings were posted inline, end with a one-line summary");
+    expect(prompt).not.toContain("OPEN FINDINGS");
+    expect(prompt).toContain("If all findings were posted inline and there is no Pre-existing list");
   });
 });

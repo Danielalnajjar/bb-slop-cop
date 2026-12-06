@@ -56,6 +56,7 @@ import {
   hasCanonicalMarker,
   markerRuleName,
   OFF_DIFF_FINDINGS_HEADING,
+  PRE_EXISTING_FINDINGS_HEADING,
   parseMarker,
 } from "./lib/marker";
 import { collectPriorComments } from "./lib/prior";
@@ -1083,7 +1084,7 @@ export default async function plugin(bb: BbPluginApi) {
         [...issues, ...review, ...reviews],
         rule.name,
       );
-      carriedFindings = collectCarriedFindings([...issues, ...reviews], rule.name, { author: ghLogin });
+      carriedFindings = collectCarriedFindings([...issues, ...review, ...reviews], rule.name, { excludeRunId: runId, author: ghLogin });
     } catch (error) {
       throwIfDispatchAborted();
       bb.log.warn(
@@ -2016,6 +2017,7 @@ export default async function plugin(bb: BbPluginApi) {
                     rule: run.ruleName,
                     runId: run.id,
                     sha: run.headSha,
+                    baseSha: store.getReviewBase(run.id),
                     finalMessage,
                     carried: read.carried,
                     isFollowUp,
@@ -2023,7 +2025,7 @@ export default async function plugin(bb: BbPluginApi) {
                 };
               };
               let { read, summary } = await account();
-              const mustPost = () => summary !== null && (summary.hasOffDiffFindings || read.carried.length > 0);
+              const mustPost = () => summary !== null && (summary.hasOffDiffFindings || summary.hasPreExistingFindings || read.carried.length > 0);
               // Reads can lag a newly posted comment. Recheck before treating
               // an empty review as final or publishing a missing body.
               if (verified.status === "no_comment" || (mustPost() && !hasMarkedSummary(verified))) {
@@ -2032,7 +2034,8 @@ export default async function plugin(bb: BbPluginApi) {
                 ({ read, summary } = await account());
               }
               if (hasMarkedSummary(verified)) {
-                if (read.carried.length === 0 && !isFollowUp) return verified;
+                if (read.carried.length === 0 && !isFollowUp &&
+                    ![...read.issues, ...read.reviews].some(comment => comment.body.includes(PRE_EXISTING_FINDINGS_HEADING))) return verified;
                 const amended = await amendPostedSummary(run, read, verified, () => waitForWork(() => runVerify()));
                 if (amended !== null) return amended;
                 if (read.carried.length === 0) return verified;
@@ -2085,13 +2088,14 @@ export default async function plugin(bb: BbPluginApi) {
     carried: CarriedFinding[];
   }
 
-  /** This PR's summaries, and the off-diff findings `run` must carry. */
+  /** This PR's summaries and earlier unresolved findings. */
   async function readCarry(run: Run, before?: number): Promise<CarryRead> {
-    const [issues, reviews] = await waitForWork(() => Promise.all([
+    const [issues, reviews, inline] = await waitForWork(() => Promise.all([
       gh.listIssueComments(run.repo, run.prNumber),
       gh.listReviews(run.repo, run.prNumber),
+      gh.listReviewComments(run.repo, run.prNumber),
     ]));
-    const history = [...issues, ...reviews].filter(comment => before === undefined || comment.createdAt < before);
+    const history = [...issues, ...reviews, ...inline].filter(comment => before === undefined || comment.createdAt < before);
     return {
       issues,
       reviews,
@@ -2140,6 +2144,7 @@ export default async function plugin(bb: BbPluginApi) {
       rule: run.ruleName,
       runId: run.id,
       sha: run.headSha,
+      baseSha: store.getReviewBase(run.id),
       finalMessage: posted.body,
       carried: read.carried,
       isFollowUp: run.previousVerifiedHead !== null,

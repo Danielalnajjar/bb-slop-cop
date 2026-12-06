@@ -163,9 +163,14 @@ describe("parseCommitVerdict for a follow-up", () => {
     { id: "commit_1.F1", severity: "must-fix" as const, state: "open" as const, path: "src/a.ts:9", title: "Charge once", text: "x", raisedIn: "commit_1" },
     { id: "commit_0.F2", severity: "must-fix" as const, state: "open" as const, path: "src/b.ts", title: "Owner", text: "y", raisedIn: "commit_0" },
   ];
-  function followUp(verdict: string, earlier: string[], mustFix: string[] = ["None."]) {
+  function followUp(verdict: string, earlier: string[], mustFix: string[] = ["None."], addEvidence = true) {
+    const rows = addEvidence ? earlier.map((line, index) => {
+      if (!/ — resolved(?: — |: )/.test(line)) return line;
+      if (line.endsWith(" —")) return line;
+      return `${line} \`${FOLLOW.headSha}:src/a.ts:${index + 1}\``;
+    }) : earlier;
     return [
-      `SlopCop commit verdict: ${verdict}`, "", "## Earlier findings", "", ...earlier, "",
+      `SlopCop commit verdict: ${verdict}`, "", "## Earlier findings", "", ...rows, "",
       "## Must-fix findings", "", ...mustFix, "", "## Reviewed files", "", "- src/a.ts", "",
       commitMarker(FOLLOW, verdict),
     ].join("\n");
@@ -207,8 +212,18 @@ describe("parseCommitVerdict for a follow-up", () => {
   });
 
   it("accepts a reason continued on the next line", () => {
-    const body = followUp("pass", ["- commit_1.F1 — resolved —", "  charges once now", "- commit_0.F2 — resolved: fixed"]);
+    const body = followUp("pass", ["- commit_1.F1 — resolved —", `  charges once now at \`${FOLLOW.headSha}:src/a.ts:1\`.`, "- commit_0.F2 — resolved: fixed"]);
     expect(parseCommitVerdict(body, FOLLOW, EARLIER).status).toBe("pass");
+  });
+
+  it("does not close from an author claim without a pinned-head citation", () => {
+    const body = followUp("pass", [
+      "- commit_1.F1 — resolved — Author says it is fixed.",
+      "- commit_0.F2 — open — Still open.",
+    ], ["None."], false);
+    expect(parseCommitVerdict(body, FOLLOW, EARLIER)).toMatchObject({
+      status: "incomplete", detail: expect.stringContaining("has no new-head line citation"), repairable: false,
+    });
   });
 
   it("accepts None. when there were no earlier must-fix findings", () => {
