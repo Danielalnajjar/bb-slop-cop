@@ -447,18 +447,27 @@ the branch it was given, because a squashed candidate's patch id changes with
 every fix. `--patch-id` is only recorded and returned. `start` compares the
 candidate with the latest `pass` or `findings` verdict for the same rule and
 key, given under the same prompt and agent request; after the rule's prompt or
-agent changes, the next candidate gets a full review. It does this on the review machine, in the project checkout the worktree
-comes from, fetching the earlier candidate from `origin` if needed: it replays the earlier candidate's change onto the new base
-(`git merge-tree --merge-base <old base> <new base> <old head>`). The new
-candidate's difference from that tree is the fix; changes from the base itself
-are excluded.
+agent changes, the next candidate gets a full review (editing a rule with
+active priors prints a warning). Before running Git preparation, `start` also
+checks across change keys for a terminal `pass` or `findings` verdict with the
+exact same `(rule, repo, policy, baseSha, headSha)` and carries it directly.
+Otherwise preparation runs on the review machine, in the project checkout the
+worktree comes from, fetching the earlier candidate from `origin` if needed: it
+replays the earlier candidate's change onto the new base
+(`git merge-tree --write-tree -z --name-only --merge-base <old base> <new base> <old head>`).
+On a clean replay, the new candidate's difference from that tree is the fix; on
+a base-merge conflict, SlopCop keeps the prior verdict and scopes the follow-up
+to the conflicted paths (diffed against the new base) plus non-conflicted paths
+modified or reverted since the replay tree, provided all affected paths lie
+within the branch diffs and the scoped delta fits the follow-up caps.
 
 | Comparison | `mode` | What happens |
 |---|---|---|
+| Same `(rule, repo, policy, base, head)` on any change key, or empty fix on a clean replay | `carried` | No thread. The earlier verdict, its open must-fix findings and its body are recorded on this head and base, with `scopeNote` naming the review it was carried from. |
 | No earlier verdict for the key | `full` | Full review of `base..head` |
-| The fix is empty: the same change on a later base | `carried` | No thread. The earlier verdict, its open must-fix findings and its body are recorded on this head and base, with `scopeNote` naming the review it was carried from. |
-| The fix changes 200 non-test lines or fewer (added plus deleted, no binary files) | `follow-up` | The reviewer marks every earlier open must-fix finding `resolved` or `open` and checks only the fix, at the rule's follow-up bar. |
-| A larger or binary fix, a replay conflict, an earlier base that is not an ancestor of the new base, an earlier candidate `origin` no longer has, or a fix path that cannot be listed | `full` | Full review of `base..head`, with the reason in `scopeNote`. The reviewer still settles earlier open must-fix findings. |
+| Clean fix changes ≤200 non-test lines, or ≤600 non-test lines covering ≤40% of branch files (no binary files) | `follow-up` | The reviewer marks every earlier open must-fix finding `resolved` or `open` and checks only the fix, at the rule's follow-up bar. |
+| Conflict-scoped fix covering ≤40% of branch files and ≤600 non-test lines (no binary or unmapped paths) | `follow-up` | The reviewer settles earlier findings and checks only the conflicted files against the new base plus newly modified/reverted fix files, with `scopeNote` set to `conflict_scoped: ...`. |
+| A larger or binary fix, an oversized/structural replay conflict, an earlier base not an ancestor of the new base, a missing prior commit, or an unlistable fix path | `full` | Full review of `base..head`, with the reason in `scopeNote`. The reviewer still settles earlier open must-fix findings. |
 
 The cutoff excludes files named `*.test.*` or `*.spec.*`, and files under
 `test/`, `tests/`, `__tests__/`, or `e2e/` at any depth. Those files still
@@ -466,18 +475,20 @@ belong to the review and its patch.
 
 When a review has an earlier verdict, its marker names the prior review.
 An incremental follow-up also names the replay tree, which the reviewer must
-reproduce. Changes that interact between the earlier change and new base commits
-are not reviewed again; SlopCop's incremental PR reviews have the same limit.
+reproduce. On clean merges, changes that interact between the earlier change and
+new base commits are not reviewed again; SlopCop's incremental PR reviews have
+the same limit.
 
 ### Result
 
 The reviewer gets the rule's prompt verbatim inside a wrapper. The wrapper
 requires the worktree to be at `--head` and clean, requires
-`git diff --name-only --no-renames` to print exactly the paths SlopCop listed
-(the range, or the fix), and replaces posting with a result contract. The
-final message must be, in order and with nothing else:
+`git diff --name-only --no-renames` to print the scoped paths SlopCop listed
+(the range, clean fix, or conflict-scoped union), and replaces posting with a
+result contract. The final message must contain:
 
-- a first line `SlopCop commit verdict: pass|findings`;
+- `SlopCop commit verdict: pass|findings` before the first section (harmless
+  plain-text preamble or whitespace around it is tolerated);
 - when there is a prior review, `## Earlier findings`;
 - `## Must-fix findings` (bullets, or only `None.`);
 - optional `## Notes` (bullets, or only `None.`);
@@ -485,9 +496,12 @@ final message must be, in order and with nothing else:
 - a last line that is exactly
   `<!-- slopcop-commit:run=… head=… base=… [prior=…] [tree=…] verdict=… -->`.
 
-Any other heading outside a code fence, text between the verdict line and the
-first section, an unclosed fence, a repeated or unknown marker field, or text
-after the marker makes the result `incomplete`.
+Any unexpected heading outside a code fence, conflicting verdict text in a
+preamble, an unclosed fence, prose where bullets are required, a repeated or
+unknown marker field, or text after the marker fails strict parsing; SlopCop
+sends at most one short format-repair turn on the same thread before recording
+the review as `incomplete` (`Review incomplete:` and thread errors fail closed
+immediately without repair).
 
 `show --json` reports `status`: `running`, `pass`, `findings` or
 `incomplete`. `verdict` is `pass` or `findings` only when all of these hold:

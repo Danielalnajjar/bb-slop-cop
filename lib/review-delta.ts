@@ -76,6 +76,8 @@ const commitFollowSchema = z.discriminatedUnion("kind", [
     kind: z.literal("fix"),
     tree: reviewSha,
     files: z.array(z.string().min(1)).min(1),
+    conflictedFiles: z.array(z.string().min(1)).optional(),
+    revertedConflictedFiles: z.array(z.string().min(1)).optional(),
     lines: z.number().int().nonnegative(),
     /** Null when the patch is larger than an attachment; the reviewer reads it from Git. */
     patchBase64: z.base64().nullable(),
@@ -102,6 +104,7 @@ export const commitPrepareContract = defineRpcContract({
       base: reviewSha,
       prior: z.object({ head: reviewSha, base: reviewSha }).nullable(),
       maxLines: z.number().int().nonnegative(),
+      maxFileRatio: z.number().positive().max(1).optional(),
     }),
     output: z.discriminatedUnion("kind", [
       z.object({ kind: z.literal("refused"), detail: z.string() }),

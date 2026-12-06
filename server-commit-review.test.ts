@@ -8,6 +8,8 @@ vi.mock("node:child_process", () => ({ execFile: vi.fn(), spawn: vi.fn() }));
 
 const HEAD = "a".repeat(40);
 const BASE = "b".repeat(40);
+const HEAD_2 = "e".repeat(40);
+const BASE_2 = "f".repeat(40);
 const TREE = "d".repeat(40);
 const BRANCH = `land-review/${HEAD}-1`;
 const THREAD = "thr_commit";
@@ -15,7 +17,7 @@ const FILES = ["src/a.ts", "src/b.ts"];
 const PATCH = Buffer.from("diff --git a/src/a.ts b/src/a.ts\n").toString("base64");
 
 /** GitHub as SlopCop's gh sees it; records every argv so tests can prove nothing was written. */
-function stubGithub(options: { tip?: string } = {}): string[][] {
+function stubGithub(options: { tip?: string; getTip?: () => string } = {}): string[][] {
   const calls: string[][] = [];
   vi.mocked(execFile).mockImplementation(((
     _file: string,
@@ -28,7 +30,7 @@ function stubGithub(options: { tip?: string } = {}): string[][] {
     let response = "[]";
     if (args.includes("user")) response = "test-user";
     else if (endpoint.includes("/git/ref/heads/")) {
-      response = JSON.stringify({ ref: `refs/heads/${BRANCH}`, object: { sha: options.tip ?? HEAD, type: "commit" } });
+      response = JSON.stringify({ ref: `refs/heads/${BRANCH}`, object: { sha: options.getTip?.() ?? options.tip ?? HEAD, type: "commit" } });
     }
     callback(null, response, "");
     return undefined as never;
@@ -40,7 +42,7 @@ function verdict(
   id: string,
   word: "pass" | "findings",
   files = FILES,
-  follow?: { prior: string; earlier: string[]; fullRange?: boolean },
+  follow?: { prior: string; earlier: string[]; fullRange?: boolean; head?: string; base?: string },
 ): string {
   return [
     `SlopCop commit verdict: ${word}`,
@@ -55,7 +57,7 @@ function verdict(
     ...files.map(path => `- ${path}`),
     "",
     commitMarker({
-      id, headSha: HEAD, baseSha: BASE,
+      id, headSha: follow?.head ?? HEAD, baseSha: follow?.base ?? BASE,
       priorReviewId: follow?.prior ?? null, interdiffTree: follow === undefined || follow.fullRange ? null : TREE,
     }, word),
   ].join("\n");
@@ -66,7 +68,8 @@ const READY = { kind: "ready", files: FILES, patchBase64: PATCH, follow: null };
 
 async function setup(options: { tip?: string; prepare?: Prepare } = {}) {
   vi.useFakeTimers();
-  const gh = stubGithub(options);
+  let currentTip = options.tip ?? HEAD;
+  const gh = stubGithub({ ...options, getTip: () => currentTip });
   const prepare = options.prepare ?? (() => READY);
   const host = createFakePluginHost({
     settings: { pollSeconds: 15 },
@@ -79,6 +82,7 @@ async function setup(options: { tip?: string; prepare?: Prepare } = {}) {
   harness.inspection.sdk.stub("threads.queue.list", () => []);
   harness.inspection.sdk.stub("threads.archive", () => ({ ok: true }));
   harness.inspection.sdk.stub("threads.stop", () => ({ ok: true }));
+  harness.inspection.sdk.stub("threads.send", () => ({ ok: true }));
   harness.inspection.sdk.stub("threads.list", () => []);
   // The first review thread is THREAD; later ones are numbered.
   let spawned = 0;
@@ -108,10 +112,11 @@ async function setup(options: { tip?: string; prepare?: Prepare } = {}) {
   const saved = await harness.behavior.callRpc("saveRule", { id: null, rule: ruleInput("Flag money bugs.") }) as { rule: { id: string } };
   const editPrompt = (prompt: string) => harness.behavior.callRpc("saveRule", { id: saved.rule.id, rule: ruleInput(prompt) });
   const cli = async (...argv: string[]) => harness.behavior.runCli(["commit-review", ...argv]);
-  const startArgs = (key = "feature-x") =>
-    ["start", "pr-review", "--head", HEAD, "--base", BASE, "--branch", BRANCH, "--change-key", key];
-  const start = async (key = "feature-x") => {
-    const result = await cli(...startArgs(key), "--json");
+  const startArgs = (key = "feature-x", target: { head?: string; base?: string } = {}) =>
+    ["start", "pr-review", "--head", target.head ?? HEAD, "--base", target.base ?? BASE, "--branch", BRANCH, "--change-key", key];
+  const start = async (key = "feature-x", target: { head?: string; base?: string } = {}) => {
+    if (options.tip === undefined) currentTip = target.head ?? HEAD;
+    const result = await cli(...startArgs(key, target), "--json");
     expect(result.stderr ?? "").toBe("");
     expect(result.exitCode).toBe(0);
     return JSON.parse(result.stdout ?? "") as { id: string; status: string; mode: string; threadId: string | null };
@@ -161,7 +166,7 @@ describe("commit reviews", () => {
         headSha: HEAD, baseSha: BASE, threadId: THREAD, filesChanged: 2, diffDelivery: "attached",
       });
       expect(prepared).toEqual({
-        repo: "acme/widgets", sourcePath: "/src/widgets", head: HEAD, base: BASE, prior: null, maxLines: 200,
+        repo: "acme/widgets", sourcePath: "/src/widgets", head: HEAD, base: BASE, prior: null, maxLines: 600, maxFileRatio: 0.4,
       });
       expect(t.harness.inspection.experimental_hostRpcCalls[0]).toMatchObject({ hostId: "host_a" });
       const spawn = t.spawnArgs(0);
@@ -255,15 +260,85 @@ describe("commit reviews", () => {
     }
   });
 
-  it("is incomplete when the review did not list every changed path", async () => {
+  it("is incomplete when the review did not list every changed path, without retrying", async () => {
     const t = await setup();
     try {
       const { id } = await t.start();
       await t.idle(verdict(id, "pass", ["src/a.ts"]));
+      expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(0);
       expect(await t.show(id)).toMatchObject({
         status: "incomplete", verdict: null, openMustFix: null,
         detail: "the review did not cover 1 of 2 changed paths: src/b.ts",
       });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("requests one format repair turn before recording incomplete when formatting stays invalid", async () => {
+    const t = await setup();
+    try {
+      const { id } = await t.start();
+      const badBody = `${verdict(id, "pass")}\nTrailing stray line.`;
+      await t.idle(badBody);
+      expect(await t.show(id)).toMatchObject({ status: "running" });
+      expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+      await t.idle(badBody);
+      expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+      expect(await t.show(id)).toMatchObject({
+        status: "incomplete", verdict: null, openMustFix: null,
+        detail: "unreadable verdict: the last line is not exactly the marker",
+      });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("recovers via one format repair turn, handles fast concurrent idle, and skips repair on input failures", async () => {
+    const t = await setup();
+    try {
+      const first = await t.start();
+      t.harness.inspection.sdk.stub("threads.send", async () => {
+        // Turn 2 finishes concurrently while Turn 1 is still returning from send.
+        await t.harness.behavior.emitThreadEvent("thread.idle", {
+          thread: makeThreadResponse({ id: THREAD, status: "idle", providerId: "codex" }),
+          lastAssistantText: verdict(first.id, "pass"),
+        });
+        return { ok: true };
+      });
+      await t.idle(`${verdict(first.id, "pass").replace("## Notes", "")}\nTrailing note.`);
+      expect(await t.show(first.id)).toMatchObject({ status: "pass", verdict: "pass" });
+      expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+
+      const inputFail = await t.start("k-input", { head: HEAD_2 });
+      await t.idle("Review incomplete: HEAD does not match", inputFail.threadId!);
+      expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+      expect(await t.show(inputFail.id)).toMatchObject({ status: "incomplete", detail: "review inputs incomplete: HEAD does not match" });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("holds the sweep during the repair grace window before finishing turn 2", async () => {
+    const t = await setup();
+    const threadStatus: "idle" | "running" = "idle";
+    let threadOutput = "";
+    t.harness.inspection.sdk.stub("threads.get", ({ threadId }) =>
+      makeThreadResponse({ id: threadId, status: threadStatus, providerId: "codex" }));
+    t.harness.inspection.sdk.stub("threads.output", () => ({ output: threadOutput }) as never);
+    try {
+      const { id } = await t.start();
+      threadOutput = `${verdict(id, "pass")}\nstray`;
+      await t.idle(threadOutput);
+      expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+      // Within 15s grace window sweep does not finish with Turn 1's stale output.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await t.show(id)).toMatchObject({ status: "running" });
+      // Once Turn 2 finishes after grace window, sweep settles it without a second repair.
+      threadOutput = verdict(id, "pass");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await t.show(id)).toMatchObject({ status: "pass" });
+      expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
     } finally {
       await t.stop();
     }
@@ -573,7 +648,7 @@ describe("later candidates for the same change", () => {
     const t = await setup({ prepare: preparing({ kind: "unchanged", tree: TREE }) });
     try {
       const priorId = await firstFindings(t);
-      const carried = await t.start();
+      const carried = await t.start("feature-x", { head: HEAD_2, base: BASE_2 });
       expect(carried).toMatchObject({
         mode: "carried", status: "findings", verdict: "findings", priorReviewId: priorId,
         openMustFix: [`${priorId}.F1`], provider: "codex", model: "gpt-test", threadId: null, diffDelivery: null,
@@ -592,7 +667,7 @@ describe("later candidates for the same change", () => {
     const t = await setup({ prepare: preparing({ kind: "fix", tree: TREE, files: ["src/a.ts"], lines: 12, patchBase64: fixPatch }) });
     try {
       const priorId = await firstFindings(t);
-      const follow = await t.start();
+      const follow = await t.start("feature-x", { head: HEAD_2 });
       expect(follow).toMatchObject({ mode: "follow-up", status: "running", priorReviewId: priorId, filesChanged: 1, diffDelivery: "attached" });
       const upload = t.harness.inspection.sdk.callsTo("projects.attachments.upload")[1]![0] as { clientFile: Uint8Array };
       expect(Buffer.from(upload.clientFile).toString("base64")).toBe(fixPatch);
@@ -601,7 +676,7 @@ describe("later candidates for the same change", () => {
       expect(prompt).toContain(`merge-tree --write-tree --no-messages --merge-base ${BASE} ${BASE} ${HEAD}`);
       expect(prompt).toContain(`Previous verified head: ${HEAD}`);
 
-      await t.idle(verdict(follow.id, "pass", ["src/a.ts"], { prior: priorId, earlier: [`- ${priorId}.F1 — resolved — charges once`] }));
+      await t.idle(verdict(follow.id, "pass", ["src/a.ts"], { prior: priorId, head: HEAD_2, earlier: [`- ${priorId}.F1 — resolved — charges once`] }));
       expect(await t.show(follow.id)).toMatchObject({
         status: "pass", openMustFix: [],
         findings: [{ id: `${priorId}.F1`, state: "resolved", raisedIn: priorId }],
@@ -612,16 +687,17 @@ describe("later candidates for the same change", () => {
   });
 
   it("keeps an earlier finding open under its ID until a follow-up resolves it", async () => {
+    const HEAD_3 = "9".repeat(40);
     const t = await setup({ prepare: preparing({ kind: "fix", tree: TREE, files: ["src/a.ts"], lines: 3, patchBase64: null }) });
     try {
       const priorId = await firstFindings(t);
-      const second = await t.start();
-      await t.idle(verdict(second.id, "findings", ["src/a.ts"], { prior: priorId, earlier: [`- ${priorId}.F1 — open — still twice`] }));
+      const second = await t.start("feature-x", { head: HEAD_2 });
+      await t.idle(verdict(second.id, "findings", ["src/a.ts"], { prior: priorId, head: HEAD_2, earlier: [`- ${priorId}.F1 — open — still twice`] }));
       expect(await t.show(second.id)).toMatchObject({ status: "findings", openMustFix: [`${priorId}.F1`] });
-      const third = await t.start();
+      const third = await t.start("feature-x", { head: HEAD_3 });
       expect(third).toMatchObject({ mode: "follow-up", priorReviewId: second.id, diffDelivery: "worktree" });
       expect(t.promptOf(2)).toContain(`- ${priorId}.F1 — `);
-      expect(t.promptOf(2)).toContain(`diff --binary --no-renames --no-ext-diff --no-textconv --ignore-submodules=none ${TREE} ${HEAD} --`);
+      expect(t.promptOf(2)).toContain(`diff --binary --no-renames --no-ext-diff --no-textconv --ignore-submodules=none ${TREE} ${HEAD_3} --`);
     } finally {
       await t.stop();
     }
@@ -631,8 +707,10 @@ describe("later candidates for the same change", () => {
     const t = await setup({ prepare: preparing({ kind: "fix", tree: TREE, files: ["src/a.ts"], lines: 3, patchBase64: null }) });
     try {
       const priorId = await firstFindings(t);
-      const follow = await t.start();
-      await t.idle(verdict(follow.id, "pass", ["src/a.ts"], { prior: priorId, earlier: ["None."] }));
+      const follow = await t.start("feature-x", { head: HEAD_2 });
+      const badBody = verdict(follow.id, "pass", ["src/a.ts"], { prior: priorId, head: HEAD_2, earlier: ["None."] });
+      await t.idle(badBody);
+      await t.idle(badBody);
       // Nothing settled the earlier finding, and an incomplete review offers no IDs to override.
       expect(await t.show(follow.id)).toMatchObject({ status: "incomplete", verdict: null, openMustFix: null });
     } finally {
@@ -647,17 +725,17 @@ describe("later candidates for the same change", () => {
     const t = await setup({ prepare: preparing(follow) });
     try {
       const priorId = await firstFindings(t);
-      const full = await t.start();
+      const full = await t.start("feature-x", { head: HEAD_2 });
       expect(full).toMatchObject({ mode: "full", priorReviewId: priorId, scopeNote: note, filesChanged: 2, diffDelivery: "attached" });
       const prompt = t.promptOf(1);
       expect(prompt).toContain(`Previous verified head: ${HEAD}`);
       expect(prompt).toContain(`- ${priorId}.F1 — `);
       expect(prompt).not.toContain("merge-tree --write-tree");
 
-      const marker = `<!-- slopcop-commit:run=${full.id} head=${HEAD} base=${BASE} prior=${priorId} verdict=findings -->`;
+      const marker = `<!-- slopcop-commit:run=${full.id} head=${HEAD_2} base=${BASE} prior=${priorId} verdict=findings -->`;
       expect(prompt).toContain(marker);
       await t.idle(verdict(full.id, "findings", FILES, {
-        prior: priorId, earlier: [`- ${priorId}.F1 — open — still twice`], fullRange: true,
+        prior: priorId, head: HEAD_2, earlier: [`- ${priorId}.F1 — open — still twice`], fullRange: true,
       }));
       expect(await t.show(full.id)).toMatchObject({
         mode: "full", status: "findings", priorReviewId: priorId, openMustFix: [`${priorId}.F1`],
@@ -668,26 +746,30 @@ describe("later candidates for the same change", () => {
   });
 
   it("carries the earliest review body unchanged through repeated carries", async () => {
+    const HEAD_3 = "9".repeat(40);
+    const BASE_3 = "8".repeat(40);
     const t = await setup({ prepare: preparing({ kind: "unchanged", tree: TREE }) });
     try {
       const priorId = await firstFindings(t);
       const original = (await t.show(priorId)).body;
-      const first = await t.start();
-      const second = await t.start();
+      const first = await t.start("feature-x", { head: HEAD_2, base: BASE_2 });
+      const second = await t.start("feature-x", { head: HEAD_3, base: BASE_3 });
       expect(await t.show(second.id)).toMatchObject({
         mode: "carried", priorReviewId: first.id, body: original,
-        scopeNote: `carried from ${first.id}: the same change on base ${BASE}`,
+        scopeNote: `carried from ${first.id}: the same change on base ${BASE_3}`,
       });
     } finally {
       await t.stop();
     }
   });
 
-  it("reviews in full after the rule's prompt changed", async () => {
+  it("reviews in full after the rule's prompt changed and warns about reset priors", async () => {
     const t = await setup({ prepare: preparing({ kind: "unchanged", tree: TREE }) });
     try {
       await firstFindings(t);
-      await t.editPrompt("Flag money and auth bugs.");
+      const cliEdit = await t.harness.behavior.runCli(["rules", "edit", "pr-review", "--prompt", "Flag money and auth bugs."]);
+      expect(cliEdit.exitCode).toBe(0);
+      expect(cliEdit.stdout).toContain("resetting 1 active branch prior(s)");
       expect(await t.start()).toMatchObject({ mode: "full", priorReviewId: null, status: "running" });
       expect(t.harness.inspection.experimental_hostRpcCalls[1]).toMatchObject({ input: { prior: null } });
     } finally {
@@ -695,12 +777,47 @@ describe("later candidates for the same change", () => {
     }
   });
 
-  it("compares only with a verdict for the same change key", async () => {
+  it("compares only with a verdict for the same change key when SHAs differ, but carries exact SHAs across change keys", async () => {
     const t = await setup({ prepare: preparing({ kind: "unchanged", tree: TREE }) });
     try {
-      await firstFindings(t);
-      expect(await t.start("other-branch")).toMatchObject({ mode: "full", priorReviewId: null, status: "running" });
+      const priorId = await firstFindings(t);
+      // Exact same (baseSha, headSha) under a renamed or trial branch carries immediately without preparing.
+      const exactCarry = await t.start("v3-trial-branch");
+      expect(exactCarry).toMatchObject({
+        mode: "carried", status: "findings", verdict: "findings", priorReviewId: priorId,
+        openMustFix: [`${priorId}.F1`], threadId: null, diffDelivery: null,
+        scopeNote: `carried from ${priorId}: exact match on base ${BASE} and head ${HEAD} (feature-x)`,
+      });
+      expect(t.harness.inspection.experimental_hostRpcCalls).toHaveLength(1);
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+
+      // Different SHAs on another change key stay isolated from incremental follow-up.
+      expect(await t.start("other-branch", { head: HEAD_2 })).toMatchObject({ mode: "full", priorReviewId: null, status: "running" });
       expect(t.harness.inspection.experimental_hostRpcCalls[1]).toMatchObject({ input: { prior: null } });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("records conflict-scoped follow-up metadata and prompt details", async () => {
+    const t = await setup({
+      prepare: preparing({
+        kind: "fix", tree: TREE, files: ["src/a.ts"], conflictedFiles: ["src/a.ts"],
+        revertedConflictedFiles: ["src/a.ts"], lines: 0, patchBase64: null,
+      }),
+    });
+    try {
+      const priorId = await firstFindings(t);
+      const follow = await t.start("feature-x", { head: HEAD_2, base: BASE_2 });
+      expect(follow).toMatchObject({
+        mode: "follow-up", status: "running", priorReviewId: priorId, filesChanged: 1,
+        diffDelivery: "worktree",
+        scopeNote: "conflict_scoped: 1 conflicted + 0 fix file(s) of 2 branch files",
+      });
+      const prompt = t.promptOf(1);
+      expect(prompt).toContain("conflict-scoped incremental");
+      expect(prompt).toContain("Conflicted reverted to");
+      expect(prompt).toContain(`All conflicted path(s) now match \`${BASE_2}\` verbatim`);
     } finally {
       await t.stop();
     }
@@ -726,7 +843,7 @@ describe("commit review sweep", () => {
       patchId: null, headSha: HEAD, baseSha: BASE, branch: BRANCH, mode: "full", priorReviewId: null,
       interdiffTree: null, scopeNote: null, files: FILES, diffDelivery: "attached", status: "running",
       verdict: null, findings: [], body: null, detail: null, threadId: null, provider: "codex",
-      model: "gpt-test", modelSource: "requested", startedAt: Date.now(), finishedAt: null,
+      model: "gpt-test", modelSource: "requested", repairAttempted: false, startedAt: Date.now(), finishedAt: null,
       ...overrides,
     };
   }

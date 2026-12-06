@@ -1,11 +1,16 @@
+import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import {
   buildCommitPrompt,
+  buildFormatRepairPrompt,
   commitMarker,
+  commitPolicy,
+  createCommitReviewStore,
   parseCommitVerdict,
   type CommitReview,
   verifyCommitBranch,
 } from "./commit-review";
+import { MIGRATIONS } from "./db";
 import type { Rule } from "./types";
 
 const HEAD = "a".repeat(40);
@@ -73,7 +78,7 @@ describe("parseCommitVerdict", () => {
     ["prose in the must-fix section", message({ mustFix: ["Nothing serious."] }), "bullets or only 'None.'"],
     ["a follow-up marker on a full review", message({ marker: commitMarker({ ...REVIEW, priorReviewId: "commit_0", interdiffTree: "d".repeat(40) }, "pass") }), "names prior commit_0"],
     ["a verdict line that disagrees with the marker", message({ markerVerdict: "findings" }), "the verdict line says 'pass'"],
-    ["text before the verdict line", message({ preface: "Here is my review." }), "not the first line"],
+    ["a heading before the verdict line", message({ preface: "# Summary" }), "before the first section heading"],
     ["another run's marker", message({ marker: commitMarker({ ...REVIEW, id: "commit_2" }, "pass") }), "names run commit_2"],
     ["another head", message({ marker: commitMarker({ ...REVIEW, headSha: "c".repeat(40) }, "pass") }), "names head"],
     ["another base", message({ marker: commitMarker({ ...REVIEW, baseSha: "c".repeat(40) }, "pass") }), "names base"],
@@ -85,7 +90,10 @@ describe("parseCommitVerdict", () => {
     ["an unknown marker field", message({ marker: commitMarker(REVIEW, "pass").replace(" verdict=", " scope=all verdict=") }), "unexpected field 'scope=all'"],
     ["an unexpected heading", message({ notes: ["None."] }).replace("## Notes", "## Summary"), "unexpected heading '## Summary'"],
     ["an unexpected deeper heading", message().replace("## Reviewed files", "### Aside\n\n## Reviewed files"), "unexpected heading '### Aside'"],
-    ["text before the first section", message().replace("## Must-fix findings", "All good.\n\n## Must-fix findings"), "text between the verdict line and the first section"],
+    ["a conflicting verdict phrase between the verdict line and the first section", message().replace("## Must-fix findings", "Verdict: findings\n\n## Must-fix findings"), "conflicting verdict"],
+    ["a bullet list smuggled in the preamble", message().replace("## Must-fix findings", "- `src/a.ts:1` — **Bug.** Fix it.\n\n## Must-fix findings"), "bullet list in preamble"],
+    ["an overly long preamble before the verdict line", message({ preface: "x".repeat(601) }), "long text in preamble"],
+    ["an overly many-lined preamble before the first section", message({ preface: "line 1\nline 2\nline 3\nline 4" }), "long text in preamble"],
     ["an unclosed code fence", message({ notes: ["- `src/a.ts:1` — **Example.** Like this:", "  ```"] }), "an unclosed code fence"],
     ["prose in the notes", message({ notes: ["Looks fine overall."] }), "notes"],
     ["two markers", message({ notes: [commitMarker(REVIEW, "pass")] }), "found 2"],
@@ -94,14 +102,23 @@ describe("parseCommitVerdict", () => {
   ])("refuses %s", (_name, body, detail) => {
     const outcome = parseCommitVerdict(body, REVIEW);
     expect(outcome.status).toBe("incomplete");
-    expect(outcome).toMatchObject({ body: body.trim() });
+    expect(outcome).toMatchObject({ body: body.trim(), repairable: true });
     expect((outcome as { detail: string }).detail).toContain(detail);
   });
 
-  it("names the changed paths the review did not list", () => {
+  it.each([
+    ["harmless text before the verdict line", message({ preface: "Here is my review." })],
+    ["review-type summary between verdict and first section", message().replace("## Must-fix findings", "Restraint review: no adversarial categories touched.\n\n## Must-fix findings")],
+    ["bold and leading spaces around the verdict line", `\n  **SlopCop commit verdict: pass**  \n\n${message().split("\n").slice(2).join("\n")}`],
+  ])("tolerates %s", (_name, body) => {
+    expect(parseCommitVerdict(body, REVIEW)).toMatchObject({ status: "pass" });
+  });
+
+  it("names the changed paths the review did not list and does not trigger format repair", () => {
     expect(parseCommitVerdict(message({ files: ["src/a.ts"] }), REVIEW)).toMatchObject({
       status: "incomplete",
       detail: "the review did not cover 1 of 2 changed paths: src/b.ts",
+      repairable: false,
     });
   });
 
@@ -120,9 +137,10 @@ describe("parseCommitVerdict", () => {
       status: "incomplete",
       detail: "review inputs incomplete: HEAD is wrong",
       body: "Review incomplete: HEAD is wrong",
+      repairable: false,
     });
-    expect(parseCommitVerdict(null, REVIEW)).toMatchObject({ status: "incomplete", body: null });
-    expect(parseCommitVerdict("  ", REVIEW)).toMatchObject({ status: "incomplete", body: null });
+    expect(parseCommitVerdict(null, REVIEW)).toMatchObject({ status: "incomplete", body: null, repairable: false });
+    expect(parseCommitVerdict("  ", REVIEW)).toMatchObject({ status: "incomplete", body: null, repairable: false });
   });
 });
 
@@ -238,5 +256,57 @@ describe("buildCommitPrompt", () => {
     expect(prompt).toContain(`diff --binary --no-renames --no-ext-diff --no-textconv --ignore-submodules=none ${BASE} ${HEAD} --`);
     expect(prompt).toContain("`git --no-replace-objects ");
     expect(prompt).not.toContain("attached");
+  });
+
+  it("explains conflict-scoped follow-ups and builds concise format repair prompts", () => {
+    const TREE = "d".repeat(40);
+    const prior = { ...REVIEW, id: "commit_0", repo: "acme/widgets", branch: "b", mode: "full", status: "findings", verdict: "findings", findings: [] } as unknown as CommitReview;
+    const review = {
+      ...REVIEW, repo: "acme/widgets", branch: "b", mode: "follow-up", priorReviewId: "commit_0",
+      interdiffTree: TREE, files: ["src/a.ts", "src/b.ts"],
+    } as CommitReview;
+    const prompt = buildCommitPrompt(
+      { name: "pr-review", prompt: "Flag bugs." } as Rule,
+      review,
+      prior,
+      "slopcop-commit_1.patch",
+      { conflictedFiles: ["src/a.ts"], revertedConflictedFiles: ["src/a.ts"] },
+    );
+    expect(prompt).toContain("conflict-scoped incremental");
+    expect(prompt).toContain("merge-tree --write-tree --name-only --no-messages");
+    expect(prompt).toContain("must exit 1 (expected conflict)");
+    expect(prompt).toContain("Conflicted reverted to");
+    const repair = buildFormatRepairPrompt(review, prior, "unreadable verdict: notes");
+    expect(repair).toContain("unreadable verdict: notes");
+    expect(repair).toContain("list only the exact paths you already reviewed");
+    expect(repair).not.toContain("- src/a.ts");
+    expect(repair).toContain(commitMarker(review, "pass"));
+  });
+});
+
+describe("commitReviewStore extensions", () => {
+  it("claims repair once, finds exact SHA verdicts across change keys, and counts active policy priors", () => {
+    const db = new Database(":memory:");
+    for (const sql of MIGRATIONS) db.exec(sql);
+    const store = createCommitReviewStore(db as never);
+    const policy = commitPolicy({ prompt: "p", request: null });
+    const now = Date.now();
+    store.insert({
+      id: "commit_exact", ruleId: "rule_1", ruleName: "pr-review", repo: "acme/widgets",
+      changeKey: "branch-a", policy, patchId: null, headSha: HEAD, baseSha: BASE, branch: "branch-a",
+      mode: "full", priorReviewId: null, interdiffTree: null, scopeNote: null, files: ["src/a.ts"],
+      diffDelivery: "attached", status: "running", verdict: null, findings: [], body: null, detail: null,
+      threadId: "thr_1", provider: "codex", model: "gpt-test", modelSource: "requested",
+      repairAttempted: false, startedAt: now, finishedAt: null,
+    });
+    expect(store.claimRepair("commit_exact")).toBe(true);
+    expect(store.claimRepair("commit_exact")).toBe(false);
+    expect(store.get("commit_exact")?.repairAttempted).toBe(true);
+    expect(store.findExactVerdict("rule_1", "acme/widgets", policy, BASE, HEAD)).toBeNull();
+    store.finish("commit_exact", { status: "pass", body: "ok", findings: [] }, { provider: "codex", model: "gpt-test", modelSource: "requested" });
+    expect(store.claimRepair("commit_exact")).toBe(false);
+    expect(store.findExactVerdict("rule_1", "acme/widgets", policy, BASE, HEAD)?.id).toBe("commit_exact");
+    expect(store.findExactVerdict("rule_1", "acme/other", policy, BASE, HEAD)).toBeNull();
+    expect(store.countActivePolicyPriors("rule_1", policy)).toEqual({ changeKeys: 1, reviews: 1 });
   });
 });
