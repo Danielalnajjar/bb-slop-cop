@@ -357,6 +357,45 @@ describe("commit reviews", () => {
     }
   });
 
+  it("ignores a late Turn-1 thread.idle arriving while the sweep already claimed format repair", async () => {
+    const t = await setup();
+    let threadStatus: "idle" | "running" = "idle";
+    let threadOutput = "";
+    let emitLateIdle: (() => Promise<void>) | null = null;
+    t.harness.inspection.sdk.stub("threads.get", ({ threadId }) =>
+      makeThreadResponse({ id: threadId, status: threadStatus, providerId: "codex" }));
+    t.harness.inspection.sdk.stub("threads.output", () => ({ output: threadOutput }) as never);
+    t.harness.inspection.sdk.stub("threads.send", async () => {
+      if (emitLateIdle !== null) await emitLateIdle();
+      return { ok: true };
+    });
+    try {
+      const { id, threadId } = await t.start();
+      const staleTurn1 = `${verdict(id, "pass")}\nTrailing note.`;
+      threadOutput = staleTurn1;
+      emitLateIdle = async () => {
+        // Late Turn-1 idle carrying the exact same stale message arrives while sweep's threads.send is in flight.
+        await t.harness.behavior.emitThreadEvent("thread.idle", {
+          thread: makeThreadResponse({ id: threadId!, status: "idle", providerId: "codex" }),
+          lastAssistantText: staleTurn1,
+        });
+      };
+      // Sweep triggers first and claims format repair.
+      await vi.advanceTimersByTimeAsync(15_000);
+      emitLateIdle = null;
+      expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+      expect(await t.show(id)).toMatchObject({ status: "running" });
+
+      // Turn 2 finishes cleanly with repaired pass.
+      threadStatus = "idle";
+      threadOutput = verdict(id, "pass");
+      await t.idle(threadOutput, threadId!);
+      expect(await t.show(id)).toMatchObject({ status: "pass", verdict: "pass" });
+    } finally {
+      await t.stop();
+    }
+  });
+
   it("is incomplete when the thread fails", async () => {
     const t = await setup();
     try {

@@ -25,6 +25,7 @@ import {
   createCommitReviewStore,
   FOLLOW_UP_MAX_FILE_RATIO,
   FOLLOW_UP_MAX_LINES,
+  hashVerdictBody,
   openMustFix,
   parseCommitVerdict,
   verifyCommitBranch,
@@ -1755,6 +1756,10 @@ export default async function plugin(bb: BbPluginApi) {
     string,
     { finalMessage: string | null; noVerdict: string | null }
   >();
+  const activeCommitInput = new Map<
+    string,
+    { finalMessage: string | null; noVerdict: string | null }
+  >();
 
   function retryKey(threadId: string, requestId: string): string {
     return `${threadId}\u0000${requestId}`;
@@ -2162,18 +2167,25 @@ export default async function plugin(bb: BbPluginApi) {
     const commit = commitReviews.findByThread(threadId);
     if (inProgress !== undefined) {
       if (!fromSweep && commit !== null && commit.status === "running" && commit.repairAttempted) {
-        queuedCommitFinish.set(threadId, { finalMessage, noVerdict });
+        const active = activeCommitInput.get(threadId);
+        if (active === undefined || active.finalMessage !== finalMessage || active.noVerdict !== noVerdict) {
+          queuedCommitFinish.set(threadId, { finalMessage, noVerdict });
+        }
       }
       return inProgress;
+    }
+    if (commit !== null && commit.status === "running") {
+      activeCommitInput.set(threadId, { finalMessage, noVerdict });
     }
     const work = commit === null
       ? finishRunOnce(threadId, finalMessage, noVerdict, recoverLiveOutput)
       : commit.status === "running"
-        ? finishCommitReview(commit, finalMessage, noVerdict)
+        ? finishCommitReview(commit, finalMessage, noVerdict, fromSweep)
         : cleanUpCommitThread(commit.threadId, false);
     const promise = work.then(
       async () => {
         finalizing.delete(threadId);
+        activeCommitInput.delete(threadId);
         const queued = queuedCommitFinish.get(threadId);
         if (queued !== undefined) {
           queuedCommitFinish.delete(threadId);
@@ -2185,6 +2197,7 @@ export default async function plugin(bb: BbPluginApi) {
       },
       (error: unknown) => {
         finalizing.delete(threadId);
+        activeCommitInput.delete(threadId);
         queuedCommitFinish.delete(threadId);
         throw error;
       },
@@ -2575,7 +2588,21 @@ export default async function plugin(bb: BbPluginApi) {
     review: CommitReview,
     finalMessage: string | null,
     noVerdict: string | null,
+    fromSweep = false,
   ): Promise<void> {
+    const sourceHash = finalMessage === null ? null : hashVerdictBody(finalMessage);
+    if (
+      !fromSweep &&
+      noVerdict === null &&
+      review.repairAttempted &&
+      sourceHash !== null &&
+      sourceHash === review.repairSourceHash &&
+      review.repairRequestedAt != null &&
+      Date.now() - review.repairRequestedAt < REPAIR_SWEEP_GRACE_MS
+    ) {
+      bb.log.info(`commit review ${review.id}: ignoring late Turn-1 idle replay during repair grace window`);
+      return;
+    }
     const prior = review.priorReviewId === null ? null : commitReviews.get(review.priorReviewId);
     let outcome: CommitReviewOutcome = noVerdict !== null
       ? { status: "incomplete", detail: noVerdict, body: finalMessage }
@@ -2603,7 +2630,7 @@ export default async function plugin(bb: BbPluginApi) {
       noVerdict === null &&
       !review.repairAttempted &&
       review.threadId !== null &&
-      commitReviews.claimRepair(review.id, outcome.repairVerdict, Date.now())
+      commitReviews.claimRepair(review.id, outcome.repairVerdict, fromSweep ? sourceHash : null, Date.now())
     ) {
       try {
         const repairPrompt = buildFormatRepairPrompt(review, prior, outcome.detail, outcome.repairVerdict);

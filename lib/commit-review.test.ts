@@ -94,17 +94,22 @@ describe("parseCommitVerdict", () => {
     ["an unknown marker field", message({ marker: commitMarker(REVIEW, "pass").replace(" verdict=", " scope=all verdict=") }), "unexpected field 'scope=all'", false],
     ["an unexpected heading on pass", message({ notes: ["None."] }).replace("## Notes", "## Summary"), "unexpected heading '## Summary'", false],
     ["an unexpected deeper heading on pass", message().replace("## Reviewed files", "### Aside\n\n## Reviewed files"), "unexpected heading '### Aside'", false],
-    ["a conflicting verdict phrase between the verdict line and the first section", message().replace("## Must-fix findings", "Verdict: findings\n\n## Must-fix findings"), "conflicting verdict", true],
-    ["blocking must-fix prose smuggled before verdict", message({ preface: "Must fix: a.ts:1 deletes user data!" }), "conflicting verdict", true],
-    ["hyphens-only verdict phrase in preamble", message({ preface: "Final verdict - findings remain" }), "conflicting verdict", true],
-    ["blocking findings prose between verdict and section", message().replace("## Must-fix findings", "Actually there is a blocking bug in a.ts; findings.\n\n## Must-fix findings"), "conflicting verdict", true],
-    ["a bullet list smuggled in the preamble", message().replace("## Must-fix findings", "- `src/a.ts:1` — **Bug.** Fix it.\n\n## Must-fix findings"), "bullet list in preamble", true],
-    ["an overly long preamble before the verdict line", message({ preface: "x".repeat(601) }), "long text in preamble", true],
-    ["an overly many-lined preamble before the first section", message({ preface: "line 1\nline 2\nline 3\nline 4" }), "long text in preamble", true],
+    ["a conflicting verdict phrase between the verdict line and the first section", message().replace("## Must-fix findings", "Verdict: findings\n\n## Must-fix findings"), "conflicting verdict", false],
+    ["blocking must-fix prose smuggled before verdict (probe B)", message({ preface: "Must fix: a.ts:1 deletes user data!" }), "conflicting verdict", false],
+    ["hyphens-only verdict phrase in preamble", message({ preface: "Final verdict - findings remain" }), "conflicting verdict", false],
+    ["blocking findings prose between verdict and section (probe A)", message().replace("## Must-fix findings", "Actually there is a blocking bug in a.ts; findings.\n\n## Must-fix findings"), "conflicting verdict", false],
+    ["critical-bug must-fix prose in preamble (probe J)", message({ preface: "Critical bug in src/a.ts that must be fixed." }), "conflicting verdict", false],
+    ["bold Review incomplete in preamble (probe D)", message({ preface: "**Review incomplete:** could not read src/b.ts" }), "conflicting verdict", false],
+    ["quoted Review incomplete in preamble (probe M)", message({ preface: "> Review incomplete: could not read src/b.ts" }), "conflicting verdict", false],
+    ["fenced must-fix bullet under Must-fix section on pass (probe C)", message({ mustFix: ["```", "- `src/a.ts:3` — **Charge once.** Double charge.", "```"] }), "bullets or only 'None.'", false],
+    ["a bullet list smuggled in the preamble (probe L)", message().replace("## Must-fix findings", "- `src/a.ts:1` — **Bug.** Fix it.\n\n## Must-fix findings"), "bullet list in preamble", false],
+    ["an overly long preamble before the verdict line", message({ preface: "x".repeat(601) }), "long text in preamble", false],
+    ["an overly many-lined preamble before the first section", message({ preface: "line 1\nline 2\nline 3\nline 4" }), "long text in preamble", false],
+    ["combined pre-verdict and inter-section preambles totaling 6 lines (probe E)", message({ preface: "l1\nl2\nl3" }).replace("## Must-fix findings", "l4\nl5\nl6\n\n## Must-fix findings"), "long text in preamble", false],
     ["an unclosed code fence", message({ notes: ["- `src/a.ts:1` — **Example.** Like this:", "  ```"] }), "an unclosed code fence", false],
     ["prose in the notes", message({ notes: ["Looks fine overall."] }), "notes", true],
     ["two markers", message({ notes: [commitMarker(REVIEW, "pass")] }), "found 2", false],
-    ["a path outside the range", message({ files: [...REVIEW.files, "src/c.ts"] }), "outside the range", true],
+    ["a path outside the range on pass (probe I)", message({ files: [...REVIEW.files, "src/c.ts"] }), "outside the range", false],
     ["prose in the reviewed-files list", message({ files: REVIEW.files }).replace("- src/b.ts", "- src/b.ts\nAll reviewed."), "not a path bullet", true],
   ])("refuses %s", (_name, body, detail, repairable) => {
     const outcome = parseCommitVerdict(body, REVIEW);
@@ -315,9 +320,9 @@ describe("commitReviewStore extensions", () => {
       threadId: "thr_1", provider: "codex", model: "gpt-test", modelSource: "requested",
       repairAttempted: false, repairMinVerdict: null, repairRequestedAt: null, startedAt: now, finishedAt: null,
     });
-    expect(store.claimRepair("commit_exact", "findings", 12345)).toBe(true);
-    expect(store.claimRepair("commit_exact", "findings", 99999)).toBe(false);
-    expect(store.get("commit_exact")).toMatchObject({ repairAttempted: true, repairMinVerdict: "findings", repairRequestedAt: 12345 });
+    expect(store.claimRepair("commit_exact", "findings", "hash1", 12345)).toBe(true);
+    expect(store.claimRepair("commit_exact", "findings", "hash2", 99999)).toBe(false);
+    expect(store.get("commit_exact")).toMatchObject({ repairAttempted: true, repairMinVerdict: "findings", repairRequestedAt: 12345, repairSourceHash: "hash1" });
     expect(store.findExactVerdict("rule_1", "acme/widgets", policy, BASE, HEAD)).toBeNull();
     store.finish("commit_exact", { status: "pass", body: "ok", findings: [] }, { provider: "codex", model: "gpt-test", modelSource: "requested" });
     expect(store.claimRepair("commit_exact")).toBe(false);

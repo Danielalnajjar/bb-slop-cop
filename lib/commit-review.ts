@@ -30,6 +30,10 @@ export function commitPolicy(rule: Pick<Rule, "prompt" | "request">): string {
   return createHash("sha256").update(JSON.stringify({ prompt: rule.prompt, request: rule.request })).digest("hex").slice(0, 32);
 }
 
+export function hashVerdictBody(body: string): string {
+  return createHash("sha256").update(body).digest("hex").slice(0, 32);
+}
+
 const SHA_RE = /^[0-9a-f]{40}$/;
 
 export type CommitReviewStatus = "running" | "pass" | "findings" | "incomplete";
@@ -86,6 +90,7 @@ export interface CommitReview {
   repairAttempted: boolean;
   repairMinVerdict?: CommitVerdict | null;
   repairRequestedAt?: number | null;
+  repairSourceHash?: string | null;
   startedAt: number;
   finishedAt: number | null;
 }
@@ -123,6 +128,7 @@ function rowToReview(row: Row): CommitReview {
     repairAttempted: Boolean(row.repair_attempted),
     repairMinVerdict: (row.repair_min_verdict == null ? null : String(row.repair_min_verdict)) as CommitVerdict | null,
     repairRequestedAt: row.repair_requested_at == null ? null : Number(row.repair_requested_at),
+    repairSourceHash: row.repair_source_hash == null ? null : String(row.repair_source_hash),
     startedAt: Number(row.started_at),
     finishedAt: row.finished_at === null ? null : Number(row.finished_at),
   };
@@ -149,26 +155,26 @@ export function createCommitReviewStore(db: Database) {
       db.prepare(
         `INSERT INTO commit_reviews (id, rule_id, rule_name, repo, change_key, policy, patch_id, head_sha, base_sha, branch,
            mode, prior_review_id, interdiff_tree, scope_note, files, diff_delivery, status, verdict, findings, body,
-           detail, thread_id, provider, model, model_source, repair_attempted, repair_min_verdict, repair_requested_at, started_at, finished_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           detail, thread_id, provider, model, model_source, repair_attempted, repair_min_verdict, repair_requested_at, repair_source_hash, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         review.id, review.ruleId, review.ruleName, review.repo, review.changeKey, review.policy, review.patchId, review.headSha,
         review.baseSha, review.branch, review.mode, review.priorReviewId, review.interdiffTree,
         review.scopeNote, JSON.stringify(review.files), review.diffDelivery, review.status, review.verdict,
         JSON.stringify(review.findings), review.body, review.detail, review.threadId, review.provider,
         review.model, review.modelSource, review.repairAttempted ? 1 : 0,
-        review.repairMinVerdict ?? null, review.repairRequestedAt ?? null, review.startedAt, review.finishedAt,
+        review.repairMinVerdict ?? null, review.repairRequestedAt ?? null, review.repairSourceHash ?? null, review.startedAt, review.finishedAt,
       );
     },
     setThread(id: string, threadId: string): void {
       db.prepare(`UPDATE commit_reviews SET thread_id = ? WHERE id = ?`).run(threadId, id);
     },
     /** Atomically claims the one allowed format-repair turn while the review is still running. */
-    claimRepair(id: string, minVerdict: CommitVerdict | null, requestedAt = Date.now()): boolean {
+    claimRepair(id: string, minVerdict: CommitVerdict | null, sourceHash: string | null, requestedAt = Date.now()): boolean {
       const result = db.prepare(
-        `UPDATE commit_reviews SET repair_attempted = 1, repair_min_verdict = ?, repair_requested_at = ?
+        `UPDATE commit_reviews SET repair_attempted = 1, repair_min_verdict = ?, repair_requested_at = ?, repair_source_hash = ?
          WHERE id = ? AND status = 'running' AND repair_attempted = 0`,
-      ).run(minVerdict, requestedAt, id) as { changes: number };
+      ).run(minVerdict, requestedAt, sourceHash, id) as { changes: number };
       return result.changes > 0;
     },
     findByThread(threadId: string): CommitReview | null {
@@ -588,7 +594,7 @@ interface Section {
 
 const FENCE_RE = /^\s*(```|~~~)/;
 const HEADING_RE = /^\s{0,3}#{1,6}(\s|$)/;
-const PREAMBLE_SMUGGLE_RE = /(?:<!--|-->|\b(?:verdict|must[- ]fix|findings?|block(?:ing|ers?)|slopcop\s+commit|review\s+incomplete)\b)/i;
+const PREAMBLE_SMUGGLE_RE = /(?:<!--|-->|\b(?:verdict|must[- ]fix|must\s+be\s+fixed|findings?|block(?:ing|ers?)|critical\s+bug|slopcop\s+commit|review\s+incomplete)\b)/i;
 
 function stripVerdictEmphasis(line: string): string {
   return line.trim().replace(/^(?:\*\*|__)(.*)(?:\*\*|__)$/, "$1").trim();
@@ -659,9 +665,11 @@ function checkRepairEligibility(
   let reviewedSections = 0;
   let mustFixSections = 0;
   let unexpectedHeadings = 0;
+  const preambleLines: string[] = [];
   const reviewedPaths = new Set<string>();
   const mustFixNonNone: string[] = [];
   const earlierBullets: string[] = [];
+  const expectedPaths = new Set(review.files);
   const allowedHeadings = new Set([
     MUST_FIX_HEADING.toLowerCase(),
     NOTES_HEADING.toLowerCase(),
@@ -672,12 +680,19 @@ function checkRepairEligibility(
   for (const line of lines) {
     const isFence = FENCE_RE.test(line);
     if (isFence) {
+      if (currentHeading === null && !fenced) preambleLines.push(line);
+      else if (currentHeading === MUST_FIX_HEADING.toLowerCase()) mustFixNonNone.push(line.trim());
       fenced = !fenced;
       continue;
     }
-    if (fenced) continue;
+    if (fenced) {
+      if (currentHeading === MUST_FIX_HEADING.toLowerCase() && line.trim() !== "") {
+        mustFixNonNone.push(line.trim());
+      }
+      continue;
+    }
 
-    if (/^\s*review\s+incomplete\s*:/i.test(line)) return null;
+    if (/\breview\s+incomplete\b[*_`\s]*:/i.test(line)) return null;
 
     if (line.includes("slopcop-commit:")) {
       const parsedMarker = parseMarkerLine(line, review);
@@ -702,6 +717,11 @@ function checkRepairEligibility(
       continue;
     }
 
+    if (currentHeading === null) {
+      preambleLines.push(line);
+      continue;
+    }
+
     const trimmed = line.trim();
     if (trimmed === "") continue;
 
@@ -720,7 +740,7 @@ function checkRepairEligibility(
   if (verdictLineCount > 1) return null;
   if (verdictLineCount === 1 && verdictLineValue !== markerVerdict) return null;
   if (reviewedSections !== 1) return null;
-  if (review.files.some(path => !reviewedPaths.has(path))) return null;
+  if (reviewedPaths.size !== expectedPaths.size || review.files.some(path => !reviewedPaths.has(path))) return null;
 
   let anyEarlierOpen = false;
   const resolvedEarlierIds = new Set<string>();
@@ -733,6 +753,7 @@ function checkRepairEligibility(
   }
   const hasMustFixContent = mustFixNonNone.length > 0;
   if (markerVerdict === "pass") {
+    if (validateHarmlessPreamble(preambleLines) !== null) return null;
     if (unexpectedHeadings > 0 || mustFixSections !== 1) return null;
     if (hasMustFixContent || anyEarlierOpen) return null;
     if (earlier.some(finding => !resolvedEarlierIds.has(finding.id))) return null;
@@ -895,12 +916,16 @@ export function parseCommitVerdict(
   if (firstSectionIndex === -1 || verdictIndex > firstSectionIndex) {
     return incomplete("the verdict line must appear before the first section heading");
   }
-  const preambleError = validateHarmlessPreamble(lines.slice(0, verdictIndex));
+  const combinedPreamble = [
+    ...lines.slice(0, verdictIndex),
+    ...lines.slice(verdictIndex + 1, firstSectionIndex),
+  ];
+  const preambleError = validateHarmlessPreamble(combinedPreamble);
   if (preambleError !== null) return incomplete(preambleError);
   const stated = stripVerdictEmphasis(lines[verdictIndex]!).slice(VERDICT_LINE_PREFIX.length).trim().toLowerCase();
   if (stated !== verdict) return incomplete(`the verdict line says '${stated}' but the marker says '${verdict}'`, true);
 
-  const all = sections(lines.slice(verdictIndex + 1, -1), [
+  const all = sections(lines.slice(firstSectionIndex, -1), [
     ...(hasPrior ? [EARLIER_FINDINGS_HEADING] : []),
     MUST_FIX_HEADING,
     NOTES_HEADING,
