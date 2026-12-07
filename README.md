@@ -322,7 +322,9 @@ The reviewer compares the same failure path at the pinned merge base and
 head before proposing a `Pre-existing` tag. SlopCop checks the cited base
 line before posting the tag. The comment includes the commit, path, line and
 why the PR did not introduce or worsen the defect. Money, access, deletion
-and privacy findings still appear in the blocking output.
+and privacy findings still appear in the blocking output. The commit-review
+CLI used by local landing checks the same evidence against the candidate's
+pinned base; an unverified tag cannot pass that review.
 
 A follow-up review re-checks earlier findings, even if the current patch
 does not touch their anchor. If the reviewer identifies the changed code that

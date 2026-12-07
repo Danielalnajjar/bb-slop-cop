@@ -28,6 +28,7 @@ import {
   hashVerdictBody,
   openMustFix,
   parseCommitVerdict,
+  verifyCommitBaseline,
   verifyCommitBranch,
   type CommitReview,
   type CommitReviewer,
@@ -2687,7 +2688,11 @@ export default async function plugin(bb: BbPluginApi) {
       ? { status: "incomplete", detail: noVerdict, body: finalMessage }
       : review.priorReviewId !== null && prior === null
         ? { status: "incomplete", detail: `the earlier review ${review.priorReviewId} is gone`, body: finalMessage }
-        : parseCommitVerdict(finalMessage, review, prior === null ? [] : openMustFix(prior));
+        : await waitForWork(() => verifyCommitBaseline(
+            parseCommitVerdict(finalMessage, review, prior === null ? [] : openMustFix(prior)),
+            review,
+            snapshotFiles(gh, review.repo),
+          ));
 
     if (
       review.repairAttempted &&

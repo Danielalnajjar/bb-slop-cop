@@ -4,6 +4,7 @@
 // marker every posted body must carry, because verification matches on them. In
 // shadow mode it forbids posting entirely and asks for the review as text, so
 // the same rule can be dry-run before it is ever visible on a PR.
+import { baselineAttributionInstructions } from "./finding-evidence";
 import { formatCarriedFindings, type CarriedFinding } from "./carry";
 import { buildMarker, buildHeader, OFF_DIFF_FINDINGS_HEADING, PRE_EXISTING_FINDINGS_HEADING, RESOLVED_FINDINGS_HEADING } from "./marker";
 import { formatPriorComments, type PriorComment } from "./prior";
@@ -265,18 +266,7 @@ If any check fails, stop without reviewing or posting to GitHub. End with
 header or marker. This is not a no-findings result. Recheck HEAD and tracked
 cleanliness before posting findings or returning a clean review.
 
-## BASELINE ATTRIBUTION
-
-To classify a finding as Pre-existing, show that the same trigger, behavior
-and impact are present at the pinned merge base. Use
-\`${reviewGit} --literal-pathspecs diff --no-ext-diff --no-textconv --unified=0 ${base} ${head} -- PATH\`
-to map unchanged lines, then inspect the exact base code with
-\`${reviewGit} show ${base}:PATH\`. An edit to the same file does not disqualify
-a finding; nor does an unchanged line prove identical behavior. Trace callers
-and dependencies as needed at both snapshots. If the PR introduces a new
-route to the failure, worsens its impact, or the base evidence is uncertain,
-report normally without tagging it. Do not use the incremental comparison tree
-as the base. These targeted evidence reads do not expand new-finding review scope.
+${baselineAttributionInstructions(reviewGit, base, head)}
 
 ## YOUR REVIEW INSTRUCTIONS
 
