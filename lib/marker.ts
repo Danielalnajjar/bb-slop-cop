@@ -28,6 +28,10 @@ export const RESOLVED_FINDINGS_HEADING = "### Resolved since the last review";
 /** Separate metadata tag identifying a summary carried forward without a new review. */
 export const CARRIED_REVIEW_MARKER_PREFIX = "<!-- slopcop-carried:from=";
 
+export function fixedAt(body: string): string | null {
+  return /^<!-- slopcop-fixed:head=([0-9a-f]{40}) -->$/m.exec(body)?.[1] ?? null;
+}
+
 export function buildCarriedReviewMarker(fromSha: string): string {
   return `${CARRIED_REVIEW_MARKER_PREFIX}${fromSha} -->`;
 }

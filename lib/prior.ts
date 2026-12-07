@@ -2,7 +2,7 @@
 // open a second thread for the same finding. Matching is path + first line,
 // not GitHub line number (those move). The agent is told to skip; this is
 // not a post-time filter — the plugin does not post.
-import { markerBelongsToRule, parseMarker } from "./marker";
+import { fixedAt, markerBelongsToRule, parseMarker } from "./marker";
 
 export interface PriorComment {
   path: string | null;
@@ -41,7 +41,7 @@ export function collectPriorComments(
     if (comment.author !== bot) continue;
     const marker = parseMarker(comment.body);
     if (marker === null || !markerBelongsToRule(marker, ruleName)) continue;
-    if (marker.kind === "summary") continue;
+    if (marker.kind === "summary" || fixedAt(comment.body) !== null) continue;
     const { title, summary } = findingText(comment.body);
     if (title.length === 0) continue;
     const key = `${comment.path ?? ""}\n${title}`;

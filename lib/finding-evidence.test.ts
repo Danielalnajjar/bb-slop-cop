@@ -22,7 +22,7 @@ it("publishes an evidenced sensitive baseline tag in blocking findings, but not 
   expect(request).toHaveBeenCalledTimes(1);
   const result = summaryToPost({
     rule: "review", runId: "run", sha: head, baseSha: base,
-    finalMessage: decorateBody(`${PRE_EXISTING_FINDINGS_HEADING}\n\n${actual.text}\n${missing.text}`,
+    finalMessage: decorateBody(`${PRE_EXISTING_FINDINGS_HEADING}\n\n${actual.text}\n${missing.text.replace(" — ", " - ")}`,
       "summary", { rule: "review", run: "run", sha: head, kind: "summary" }),
     evidence: { baseline: new Set([actual.text]), resolved: new Set() },
   });

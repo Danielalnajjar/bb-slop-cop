@@ -394,7 +394,7 @@ function classifyBaselineFindings(
   const next = [...lines.slice(0, section.heading), ...replacement, ...lines.slice(section.end)];
   const open = findSection(next, OFF_DIFF_FINDINGS_HEADING, next.findIndex(line => line.includes(markerText)));
   const blocking = invalid.map(item => accepted !== undefined && !accepted.has(item.text)
-    ? item.text.replace(/(—\s+\*\*)Pre-existing \([^)]*\):\s*/i, "$1") : item.text);
+    ? item.text.replace(/^(.*?)(?:Pre-existing \([^\r\n)]*\):\s*)/i, "$1") : item.text);
   if (open === null) next.splice(section.heading, 0, OFF_DIFF_FINDINGS_HEADING, "", ...blocking, "");
   else next.splice(open.end, 0, ...blocking);
   return next;

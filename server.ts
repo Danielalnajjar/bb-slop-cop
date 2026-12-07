@@ -64,7 +64,7 @@ import {
 import { collectPriorComments } from "./lib/prior";
 import { CARRIED_SUFFIX, collectCarriedFindings, findSection, summaryFindings, uniqueFixClaims, type CarriedFinding } from "./lib/carry";
 import { hasBaselineEvidence, hasFixEvidence, snapshotFiles } from "./lib/finding-evidence";
-import { restoreOpenInlineFindings, settleReviewThreads } from "./lib/review-threads";
+import { markFixedComments } from "./lib/fixed-comments";
 import { resolveThreadSectionId } from "./lib/sections";
 import { expandHome, homeRelative } from "./lib/paths";
 import {
@@ -2113,18 +2113,9 @@ export default async function plugin(bb: BbPluginApi) {
     const history = [...issues, ...reviews, ...inline].filter(comment => before === undefined || comment.createdAt < before);
     const earlierInline = inline.filter(comment => before === undefined || comment.createdAt < before);
     const excluded = includeCurrent ? "" : run.id;
-    let carried = collectCarriedFindings(history, run.ruleName, {
+    const carried = collectCarriedFindings(history, run.ruleName, {
       excludeRunId: excluded, author, baseForRun: store.getReviewBase,
     });
-    try {
-      carried = await waitForWork(() => restoreOpenInlineFindings({
-        gh, repo: run.repo, prNumber: run.prNumber, rule: run.ruleName,
-        runId: excluded, login: author, inline: earlierInline, carried,
-      }));
-    } catch (error) {
-      watcherSignal?.throwIfAborted();
-      bb.log.warn(`run ${run.id}: could not read reopened review threads: ${String(error)}`);
-    }
     return { issues, reviews, inline: earlierInline, carried };
   }
 
@@ -2164,7 +2155,7 @@ export default async function plugin(bb: BbPluginApi) {
     for (const { finding, original } of uniqueFixClaims(listed.open, listed.resolved, read.carried)) {
       if (await waitForWork(() => hasFixEvidence(readFile, run.headSha, finding, original))) fixed.push(finding);
     }
-    const resolved = fixed.length === 0 ? new Set<string>() : await settleReviewThreads({
+    const resolved = fixed.length === 0 ? new Set<string>() : await markFixedComments({
       gh: {
         request: (method, endpoint, data) => waitForWork(() => gh.request(method, endpoint, data)),
         getPullRequest: (repo, number) => waitForWork(() => gh.getPullRequest(repo, number)),
@@ -2178,7 +2169,14 @@ export default async function plugin(bb: BbPluginApi) {
       inline: read.inline,
       fixed,
       shadow: run.mode === "shadow",
-      onError: error => bb.log.warn(`run ${run.id}: could not settle review threads: ${String(error)}`),
+      isRecordedInline: (id, commentId, sha) => {
+        const earlier = store.getRun(id);
+        return earlier !== null && earlier.repo === run.repo && earlier.prNumber === run.prNumber &&
+          earlier.ruleId === run.ruleId && earlier.headSha === sha &&
+          store.listComments(id).some(comment =>
+            comment.githubId === commentId && comment.kind === "inline" && comment.attribution === "marker");
+      },
+      onError: error => bb.log.warn(`run ${run.id}: could not mark review comments fixed: ${String(error)}`),
     });
     return buildSummary(run, read, body, { baseline, resolved });
   }

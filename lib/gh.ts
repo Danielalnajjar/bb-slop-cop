@@ -38,6 +38,8 @@ export interface GhClient {
 
 export interface GhComment {
   id: string;
+  inReplyTo?: string;
+  pullRequestUrl?: string;
   body: string;
   url: string | null;
   author: string | null;
@@ -151,11 +153,13 @@ function asRecord(value: unknown): Record<string, unknown> {
 }
 
 /** Normalizes the three differently-shaped comment endpoints into one type. */
-function toComment(raw: unknown): GhComment {
+export function toComment(raw: unknown): GhComment {
   const row = asRecord(raw);
   const user = asRecord(row.user);
   return {
     id: String(row.id ?? ""),
+    ...(row.in_reply_to_id == null ? {} : { inReplyTo: String(row.in_reply_to_id) }),
+    ...(typeof row.pull_request_url === "string" ? { pullRequestUrl: row.pull_request_url } : {}),
     body: typeof row.body === "string" ? row.body : "",
     url: typeof row.html_url === "string" ? row.html_url : null,
     author: typeof user.login === "string" ? user.login : null,
@@ -209,7 +213,7 @@ export function toPullRequest(raw: unknown): PullRequest {
 export function createGhClient(ghPath: string, timeoutMs = 30_000): GhClient {
   // Project in gh, before execFile buffers stdout: a page of diff_hunk or
   // file patch fields can itself exceed the output guard.
-  const commentProjection = "map({id, body, html_url, user: {login: .user.login}, path, line, original_line, submitted_at, created_at})";
+  const commentProjection = "map({id, body, html_url, in_reply_to_id, pull_request_url, user: {login: .user.login}, path, line, original_line, submitted_at, created_at})";
   const pullRequestProjection = `map({
     number, title, draft, user: {login: .user.login}, author_association,
     head: {sha: .head.sha, ref: .head.ref, repo: {full_name: .head.repo.full_name}},

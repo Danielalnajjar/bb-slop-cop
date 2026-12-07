@@ -325,13 +325,12 @@ why the PR did not introduce or worsen the defect. Money, access, deletion
 and privacy findings still appear in the blocking output.
 
 A follow-up review re-checks earlier findings, even if the current patch
-does not touch their anchor. SlopCop will resolve an inline thread only when
-the reviewer gives a reason citing changed code at the current head, GitHub
-confirms the thread has a SlopCop bot root, and the posting identity can
-resolve it. Moving a line is not evidence of a fix. A stale head, uncertain
-evidence, or denied mutation leaves the finding open. The resolution reason
-is recorded in the follow-up summary. Shadow runs check evidence but never
-change GitHub.
+does not touch their anchor. If the reviewer identifies the changed code that
+prevents the failure, SlopCop edits its own verified inline comment to
+`Fixed in <commit>` and keeps the reason in the follow-up summary. This does
+not change GitHub's Resolve conversation state or require source-write access.
+Moving a line is not evidence of a fix. A stale head, uncertain evidence, or
+denied edit leaves the finding open. Shadow runs never edit GitHub.
 
 ## Development
 

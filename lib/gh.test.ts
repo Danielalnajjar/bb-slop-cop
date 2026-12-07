@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { createGhClient } from "./gh";
 
-const commentProjection = "map({id, body, html_url, user: {login: .user.login}, path, line, original_line, submitted_at, created_at})";
+const commentProjection = "map({id, body, html_url, in_reply_to_id, pull_request_url, user: {login: .user.login}, path, line, original_line, submitted_at, created_at})";
 
 async function setup(count: number, bodySize = 0, hunkSize = 0) {
   const dir = await mkdtemp(join(tmpdir(), "slopcop-gh-"));

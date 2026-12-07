@@ -15,18 +15,23 @@ export function citedLines(text: string, sha: string): { path: string; line: num
 export function snapshotFiles(gh: Pick<GhClient, "request">, repo: string) {
   const cache = new Map<string, Promise<string[] | null>>();
   return async (sha: string, path: string): Promise<string[] | null> => {
-    const parts = path.split("/");
+    const parts = path.replace(/^\.\//, "").split("/");
     if (parts.some(part => part === "" || part === "." || part === "..")) return null;
     const key = `${sha}:${path}`;
     if (!cache.has(key)) {
       const endpoint = `repos/${repo}/contents/${parts.map(encodeURIComponent).join("/")}?ref=${sha}`;
-      cache.set(key, gh.request("GET", endpoint).then(value => {
-        const file = value as { type?: string; encoding?: string; content?: string } | null;
-        if (file?.type !== "file" || file.encoding !== "base64" || typeof file.content !== "string") return null;
-        const source = Buffer.from(file.content, "base64").toString("utf8");
-        if (source.includes("\0") || source.includes("\uFFFD")) return null;
+      cache.set(key, (async () => {
+        type Blob = { type?: string; sha?: string; encoding?: string; content?: string };
+        let file = await gh.request("GET", endpoint) as Blob | null;
+        if (file?.type !== "file") return null;
+        if (file.encoding === "none" && /^[0-9a-f]{40}$/.test(file.sha ?? "")) {
+          file = await gh.request("GET", `repos/${repo}/git/blobs/${file.sha}`) as Blob | null;
+        }
+        if (file?.encoding !== "base64" || typeof file.content !== "string") return null;
+        const source = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(file.content, "base64"));
+        if (source.includes("\0")) return null;
         return source.replace(/\r?\n$/, "").split(/\r?\n/);
-      }).catch(() => null));
+      })().catch(() => null));
     }
     return (await cache.get(key)) ?? null;
   };
@@ -53,17 +58,21 @@ export async function hasFixEvidence(
 ): Promise<boolean> {
   if (!/\bFixed:\s+\S/i.test(finding.text)) return false;
   const origin = original.originSha;
+  if (origin === undefined || origin === head) return false;
   for (const { path, line } of citedLines(finding.text, head)) {
-    const current = (await read(head, path))?.[line - 1]?.trim();
-    if (!current) continue;
-    if (origin === undefined) return true;
-    // Same source at a different line (or in a renamed file) is not a fix.
-    // Cite the changed guard, caller, or other code that prevents the fault.
-    const originalFile = await read(origin, original.path);
-    if (originalFile === null) continue;
-    const previousFile = path === original.path ? originalFile : await read(origin, path);
-    if (!originalFile.some(text => text.trim() === current) &&
-        !previousFile?.some(text => text.trim() === current)) return true;
+    const current = await read(head, path);
+    const text = current?.[line - 1]?.trim();
+    if (!text || !/[\p{L}\p{N}_]/u.test(text)) continue;
+    const oldAnchor = original.path === "" ? null : await read(origin, original.path);
+    const oldCitation = path === original.path ? oldAnchor : await read(origin, path);
+    if (oldAnchor === null && oldCitation === null) continue;
+    // A finding's old anchor merely reappearing elsewhere is not evidence.
+    if (original.line !== null && oldAnchor?.[original.line - 1]?.trim() === text) continue;
+    if (oldCitation === null && oldAnchor?.some(value => value.trim() === text)) continue;
+    const window = current!.slice(Math.max(0, line - 2), line + 1).map(value => value.trim());
+    const repeats = (file: string[] | null) => file?.some((value, index) =>
+      value.trim() === window[0] && window.every((part, offset) => file[index + offset]?.trim() === part));
+    if (!repeats(oldAnchor) && !repeats(oldCitation)) return true;
   }
   return false;
 }

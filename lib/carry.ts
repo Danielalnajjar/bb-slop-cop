@@ -10,6 +10,7 @@ import { citedLines } from "./finding-evidence";
 import {
   buildHeader,
   isFenceClose,
+  fixedAt,
   markerBelongsToRule,
   matchFenceOpen,
   OFF_DIFF_FINDINGS_HEADING,
@@ -211,7 +212,7 @@ export function collectCarriedFindings(
       return [{ createdAt: comment.createdAt, open: open.map(item => ({ ...item, originSha: marker.sha })), resolved: resolved.filter(item => citesLineAt(item.text, marker.sha)) }];
     }
     // Inline comments are actionable findings. Never admit one without verifying the bot's identity.
-    if (marker.kind !== "inline" || options.author == null) return [];
+    if (marker.kind !== "inline" || options.author == null || fixedAt(comment.body) !== null) return [];
     const finding = inlineFinding(comment, ruleName);
     return finding === null ? [] : [{ createdAt: comment.createdAt, open: [{ ...finding, originSha: marker.sha }], resolved: [] }];
   }).sort((a, b) => a.createdAt - b.createdAt);
@@ -249,7 +250,8 @@ that moved or was renamed. A moved, outdated or missing anchor is not a fix.
 - Verified fixed: list it under \`${RESOLVED_FINDINGS_HEADING}\`, with the
   new-head citation \`HEAD_SHA:path:line\` and one sentence starting \`Fixed:\`
   explaining the change that made the original failure impossible. Cite the
-  changed guard, caller or other code that now prevents the fault. An author
+  changed guard, caller or other code that now prevents the fault; an unchanged
+  copy of the original anchor or an unchanged excerpt does not count. An author
   reply is not proof. If the fix is in a different path, say how it removes
   the fault linked to the earlier finding.
 
