@@ -55,12 +55,16 @@ import {
   decorateBody,
   hasCanonicalMarker,
   markerRuleName,
+  markerBelongsToRule,
   OFF_DIFF_FINDINGS_HEADING,
   PRE_EXISTING_FINDINGS_HEADING,
+  RESOLVED_FINDINGS_HEADING,
   parseMarker,
 } from "./lib/marker";
 import { collectPriorComments } from "./lib/prior";
-import { CARRIED_SUFFIX, collectCarriedFindings, type CarriedFinding } from "./lib/carry";
+import { CARRIED_SUFFIX, collectCarriedFindings, findSection, summaryFindings, uniqueFixClaims, type CarriedFinding } from "./lib/carry";
+import { hasBaselineEvidence, hasFixEvidence, snapshotFiles } from "./lib/finding-evidence";
+import { restoreOpenInlineFindings, settleReviewThreads } from "./lib/review-threads";
 import { resolveThreadSectionId } from "./lib/sections";
 import { expandHome, homeRelative } from "./lib/paths";
 import {
@@ -802,8 +806,19 @@ export default async function plugin(bb: BbPluginApi) {
         ? "no prior verified review found"
         : await verifyCarryPrior(rule, prNumber, prior);
       if (priorMiss === null) {
-        canCarry = true;
-        scopeNote = `${delta?.kind === "patch" && delta.baseMerged ? "carried: base merge with no" : "carried: no"} PR-owned changes since ${prior!.headSha}`;
+        const previous = store.getRun(prior!.id);
+        let recheck = false;
+        if (previous !== null && prior!.baseSha !== baseRefOid) {
+          try {
+            recheck = (await readCarry(previous, { includeCurrent: true })).carried.length > 0;
+          } catch {
+            watcherSignal?.throwIfAborted();
+            recheck = true;
+          }
+        }
+        canCarry = !recheck;
+        scopeNote = recheck ? "rechecking open findings after the base changed"
+          : `carried: ${delta?.kind === "patch" && delta.baseMerged ? "base merge with no" : "no"} PR-owned changes since ${prior!.headSha}`;
       } else {
         delta = null;
         scopeNote = formatIncrementalMiss("unverified_prior", priorMiss);
@@ -1076,19 +1091,9 @@ export default async function plugin(bb: BbPluginApi) {
     let carriedFindings: CarriedFinding[] = [];
     try {
       const author = await requireReviewLogin();
-      const [issues, review, reviews] = await waitForWork(() => Promise.all([
-        gh.listIssueComments(rule.repo, pullRequest.number),
-        gh.listReviewComments(rule.repo, pullRequest.number),
-        gh.listReviews(rule.repo, pullRequest.number),
-      ]));
-      priorComments = collectPriorComments(
-        [...issues, ...review, ...reviews],
-        rule.name,
-        author,
-      );
-      carriedFindings = collectCarriedFindings([...issues, ...review, ...reviews], rule.name, {
-        excludeRunId: runId, author, baseForRun: store.getReviewBase,
-      });
+      const read = await readCarry(reservation);
+      priorComments = collectPriorComments([...read.issues, ...read.inline, ...read.reviews], rule.name, author);
+      carriedFindings = read.carried;
     } catch (error) {
       throwIfDispatchAborted();
       bb.log.warn(
@@ -1987,7 +1992,12 @@ export default async function plugin(bb: BbPluginApi) {
 
       const result =
         run.mode === "shadow"
-          ? verifyShadow({ runId: run.id, finalMessage })
+          ? await (async () => {
+              if (!finalMessage?.includes(PRE_EXISTING_FINDINGS_HEADING) &&
+                  !finalMessage?.includes(RESOLVED_FINDINGS_HEADING)) return verifyShadow({ runId: run.id, finalMessage });
+              const summary = await checkedSummary(run, await readCarry(run), finalMessage);
+              return verifyShadow({ runId: run.id, finalMessage: summary?.body ?? finalMessage });
+            })()
           : await (async () => {
               const hasMarkedSummary = (result: VerifyResult) => result.comments.some(
                 comment => comment.kind === "summary" && comment.attribution === "marker",
@@ -2015,18 +2025,7 @@ export default async function plugin(bb: BbPluginApi) {
               const isFollowUp = run.previousVerifiedHead !== null;
               const account = async () => {
                 const read = await readCarry(run);
-                return {
-                  read,
-                  summary: summaryToPost({
-                    rule: run.ruleName,
-                    runId: run.id,
-                    sha: run.headSha,
-                    baseSha: store.getReviewBase(run.id),
-                    finalMessage,
-                    carried: read.carried,
-                    isFollowUp,
-                  }),
-                };
+                return { read, summary: buildSummary(run, read, finalMessage) };
               };
               let { read, summary } = await account();
               const mustPost = () => summary !== null && (summary.hasOffDiffFindings || summary.hasPreExistingFindings || read.carried.length > 0);
@@ -2044,6 +2043,7 @@ export default async function plugin(bb: BbPluginApi) {
                 if (amended !== null) return amended;
                 if (read.carried.length === 0) return verified;
               }
+              summary = await checkedSummary(run, read, finalMessage);
               if (summary === null) return verified;
               if (!mustPost() && verified.comments.length > 0) return verified;
               await waitForWork(() => gh.request(
@@ -2089,6 +2089,7 @@ export default async function plugin(bb: BbPluginApi) {
   interface CarryRead {
     issues: GhComment[];
     reviews: GhComment[];
+    inline: GhComment[];
     carried: CarriedFinding[];
   }
 
@@ -2099,7 +2100,10 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /** This PR's summaries and earlier unresolved findings. */
-  async function readCarry(run: Run, before?: number): Promise<CarryRead> {
+  async function readCarry(
+    run: Run, options: { before?: number; includeCurrent?: boolean } = {},
+  ): Promise<CarryRead> {
+    const { before, includeCurrent } = options;
     const author = await requireReviewLogin();
     const [issues, reviews, inline] = await waitForWork(() => Promise.all([
       gh.listIssueComments(run.repo, run.prNumber),
@@ -2107,13 +2111,76 @@ export default async function plugin(bb: BbPluginApi) {
       gh.listReviewComments(run.repo, run.prNumber),
     ]));
     const history = [...issues, ...reviews, ...inline].filter(comment => before === undefined || comment.createdAt < before);
-    return {
-      issues,
-      reviews,
-      carried: collectCarriedFindings(history, run.ruleName, {
-        excludeRunId: run.id, author, baseForRun: store.getReviewBase,
-      }),
-    };
+    const earlierInline = inline.filter(comment => before === undefined || comment.createdAt < before);
+    const excluded = includeCurrent ? "" : run.id;
+    let carried = collectCarriedFindings(history, run.ruleName, {
+      excludeRunId: excluded, author, baseForRun: store.getReviewBase,
+    });
+    try {
+      carried = await waitForWork(() => restoreOpenInlineFindings({
+        gh, repo: run.repo, prNumber: run.prNumber, rule: run.ruleName,
+        runId: excluded, login: author, inline: earlierInline, carried,
+      }));
+    } catch (error) {
+      watcherSignal?.throwIfAborted();
+      bb.log.warn(`run ${run.id}: could not read reopened review threads: ${String(error)}`);
+    }
+    return { issues, reviews, inline: earlierInline, carried };
+  }
+
+  function buildSummary(
+    run: Run, read: CarryRead, finalMessage: string | null,
+    evidence?: { baseline: Set<string>; resolved: Set<string> },
+  ) {
+    return summaryToPost({
+      rule: run.ruleName,
+      runId: run.id,
+      sha: run.headSha,
+      baseSha: store.getReviewBase(run.id),
+      finalMessage,
+      carried: read.carried,
+      isFollowUp: run.previousVerifiedHead !== null,
+      evidence,
+    });
+  }
+
+  async function checkedSummary(run: Run, read: CarryRead, body: string | null) {
+    const marker = parseMarker(body ?? "");
+    if (!body || marker?.kind !== "summary" || marker.run !== run.id ||
+        marker.sha !== run.headSha || !markerBelongsToRule(marker, run.ruleName)) {
+      return buildSummary(run, read, body, { baseline: new Set(), resolved: new Set() });
+    }
+    const base = store.getReviewBase(run.id);
+    const lines = body.split(/\r?\n/);
+    const markerLine = lines.findIndex(line => line.includes("<!-- slopcop:"));
+    const baselineClaims = findSection(lines, PRE_EXISTING_FINDINGS_HEADING, markerLine)?.items ?? [];
+    const readFile = snapshotFiles(gh, run.repo);
+    const baseline = new Set<string>();
+    for (const finding of baselineClaims) {
+      if (await waitForWork(() => hasBaselineEvidence(readFile, base, finding))) baseline.add(finding.text);
+    }
+    const listed = summaryFindings(body, null);
+    const fixed: CarriedFinding[] = [];
+    for (const { finding, original } of uniqueFixClaims(listed.open, listed.resolved, read.carried)) {
+      if (await waitForWork(() => hasFixEvidence(readFile, run.headSha, finding, original))) fixed.push(finding);
+    }
+    const resolved = fixed.length === 0 ? new Set<string>() : await settleReviewThreads({
+      gh: {
+        request: (method, endpoint, data) => waitForWork(() => gh.request(method, endpoint, data)),
+        getPullRequest: (repo, number) => waitForWork(() => gh.getPullRequest(repo, number)),
+      },
+      repo: run.repo,
+      prNumber: run.prNumber,
+      rule: run.ruleName,
+      runId: run.id,
+      head: run.headSha,
+      login: await requireReviewLogin(),
+      inline: read.inline,
+      fixed,
+      shadow: run.mode === "shadow",
+      onError: error => bb.log.warn(`run ${run.id}: could not settle review threads: ${String(error)}`),
+    });
+    return buildSummary(run, read, body, { baseline, resolved });
   }
 
   async function waitForOlderFinalizers(run: Run, threadId: string): Promise<void> {
@@ -2157,15 +2224,7 @@ export default async function plugin(bb: BbPluginApi) {
       if ([...read.issues, ...read.reviews].some(comment => isRunSummary(run, comment))) return null;
       throw new Error("this run's summary was verified but missing from the read that checks carried off-diff findings");
     }
-    const amended = summaryToPost({
-      rule: run.ruleName,
-      runId: run.id,
-      sha: run.headSha,
-      baseSha: store.getReviewBase(run.id),
-      finalMessage: posted.body,
-      carried: read.carried,
-      isFollowUp: run.previousVerifiedHead !== null,
-    });
+    const amended = await checkedSummary(run, read, posted.body);
     if (amended === null || amended.body === posted.body.trim()) return verified;
     await waitForWork(() => issue
       ? gh.request("PATCH", `repos/${run.repo}/issues/comments/${posted.id}`, { body: amended.body })
@@ -3859,7 +3918,7 @@ export default async function plugin(bb: BbPluginApi) {
           let result = await runVerify();
           // A run that left a carried finding out is not done, however its
           // comments verify: hold it to the same account as the finalizer.
-          const read = await readCarry(run, run.startedAt);
+          const read = await readCarry(run, { before: run.startedAt });
           if (read.carried.length > 0 || run.previousVerifiedHead !== null) {
             const hasSummary = result.comments.some(comment => comment.kind === "summary" && comment.attribution === "marker");
             const amended = hasSummary ? await amendPostedSummary(run, read, result, runVerify) : null;

@@ -335,6 +335,8 @@ export function summaryToPost(options: {
   finalMessage: string | null;
   carried?: CarriedFinding[];
   isFollowUp?: boolean;
+  /** Evidence checked by the finalizer at the GitHub snapshot. */
+  evidence?: { baseline: Set<string>; resolved: Set<string> };
 }): { body: string; hasOffDiffFindings: boolean; hasPreExistingFindings: boolean; appended: number } | null {
   if (incompleteReviewReason(options.finalMessage) !== null) return null;
   const carried = options.carried ?? [];
@@ -364,8 +366,8 @@ export function summaryToPost(options: {
   const filteredLines = options.isFollowUp === true
     ? stripFollowUpNotes(rawLines, markerText, options.rule, carried.length > 0)
     : rawLines;
-  const evidencedLines = keepVerifiedResolutions(filteredLines, markerText, options.sha, carried);
-  const classifiedLines = classifyBaselineFindings(evidencedLines, markerText, options.baseSha);
+  const evidencedLines = keepVerifiedResolutions(filteredLines, markerText, options.sha, carried, options.evidence?.resolved);
+  const classifiedLines = classifyBaselineFindings(evidencedLines, markerText, options.baseSha, options.evidence?.baseline);
   const { lines, appended } = appendUnaccounted(
     classifiedLines,
     markerText,
@@ -377,19 +379,24 @@ export function summaryToPost(options: {
 }
 
 /** Do not let a sensitive or unevidenced finding become non-blocking by its heading. */
-function classifyBaselineFindings(lines: string[], markerText: string, base: string | null | undefined): string[] {
+function classifyBaselineFindings(
+  lines: string[], markerText: string, base: string | null | undefined, accepted?: Set<string>,
+): string[] {
   const marker = lines.findIndex(line => line.includes(markerText));
   const section = findSection(lines, PRE_EXISTING_FINDINGS_HEADING, marker);
   if (section === null) return lines;
-  const invalid = section.items.filter(item => !hasNonBlockingBaselineEvidence(item.text, base));
+  const invalid = section.items.filter(item => !hasNonBlockingBaselineEvidence(item.text, base) ||
+    (accepted !== undefined && !accepted.has(item.text)));
   if (invalid.length === 0) return lines;
   const invalidSet = new Set(invalid);
   const valid = section.items.filter(item => !invalidSet.has(item));
   const replacement = valid.length === 0 ? [] : [PRE_EXISTING_FINDINGS_HEADING, "", ...valid.map(item => item.text)];
   const next = [...lines.slice(0, section.heading), ...replacement, ...lines.slice(section.end)];
   const open = findSection(next, OFF_DIFF_FINDINGS_HEADING, next.findIndex(line => line.includes(markerText)));
-  if (open === null) next.splice(section.heading, 0, OFF_DIFF_FINDINGS_HEADING, "", ...invalid.map(item => item.text), "");
-  else next.splice(open.end, 0, ...invalid.map(item => item.text));
+  const blocking = invalid.map(item => accepted !== undefined && !accepted.has(item.text)
+    ? item.text.replace(/(—\s+\*\*)Pre-existing \([^)]*\):\s*/i, "$1") : item.text);
+  if (open === null) next.splice(section.heading, 0, OFF_DIFF_FINDINGS_HEADING, "", ...blocking, "");
+  else next.splice(open.end, 0, ...blocking);
   return next;
 }
 
@@ -398,11 +405,13 @@ function keepVerifiedResolutions(
   markerText: string,
   head: string,
   carried: CarriedFinding[],
+  accepted?: Set<string>,
 ): string[] {
   const section = findSection(lines, RESOLVED_FINDINGS_HEADING, lines.findIndex(line => line.includes(markerText)));
   if (section === null) return lines;
   const known = new Set(carried.map(findingKey));
-  const verified = section.items.filter(item => known.has(findingKey(item)) && citesLineAt(item.text, head));
+  const verified = section.items.filter(item => known.has(findingKey(item)) && citesLineAt(item.text, head) &&
+    (accepted === undefined || accepted.has(item.text)));
   const replacement = verified.length === 0
     ? []
     : [RESOLVED_FINDINGS_HEADING, "", ...verified.map(item => item.text)];

@@ -90,7 +90,8 @@ ancestor of the current one, then merges the captured PR merge base into that
 older head to construct a comparison tree. The attached patch compares that tree
 with the new head. It excludes work imported from the base branch but includes
 any PR-owned changes or merge resolutions. An empty range completes the check
-without launching a reviewer. A patch over 2 MiB is not attached: the reviewer
+without launching a reviewer unless the base changed and the rule has open
+findings to re-check. A patch over 2 MiB is not attached: the reviewer
 reads the same range with `git diff` in its pinned worktree, recomputing the
 comparison tree from the two commits if it is absent. If SlopCop cannot compute
 the incremental patch, it reviews the full pinned PR diff, as it does when no
@@ -314,6 +315,23 @@ mid-review, cancels its run with the reason recorded, and an idle one is
 verified as if it had just finished. A run whose thread BB can no longer
 describe stays open for `runs cancel`, which cancels it with "cancelled by
 operator" and stops the thread. Cancelling an already-finished run is refused.
+
+### Baseline tags and fixed findings
+
+The reviewer compares the same failure path at the pinned merge base and
+head before proposing a `Pre-existing` tag. SlopCop checks the cited base
+line before posting the tag. The comment includes the commit, path, line and
+why the PR did not introduce or worsen the defect. Money, access, deletion
+and privacy findings still appear in the blocking output.
+
+A follow-up review re-checks earlier findings, even if the current patch
+does not touch their anchor. SlopCop will resolve an inline thread only when
+the reviewer gives a reason citing changed code at the current head, GitHub
+confirms the thread has a SlopCop bot root, and the posting identity can
+resolve it. Moving a line is not evidence of a fix. A stale head, uncertain
+evidence, or denied mutation leaves the finding open. The resolution reason
+is recorded in the follow-up summary. Shadow runs check evidence but never
+change GitHub.
 
 ## Development
 
