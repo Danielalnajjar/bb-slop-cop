@@ -94,6 +94,17 @@ beforeEach(() => {
       callback(null, JSON.stringify(openPullRequests), "");
       return undefined as never;
     }
+    if (endpoint.includes("/contents/src/access.ts?ref=")) {
+      const guard = endpoint.endsWith("abc123") ? "if (!authorized) throw new Error();" : "loadRecord();";
+      callback(null, JSON.stringify({
+        type: "file", encoding: "base64", content: Buffer.from("\n".repeat(31) + guard).toString("base64"),
+      }), "");
+      return undefined as never;
+    }
+    if (endpoint === "repos/acme/widgets/pulls/42") {
+      callback(null, JSON.stringify({ head: { sha: "abc123" }, state: "open" }), "");
+      return undefined as never;
+    }
     if (endpoint.includes("/pulls/42/comments") && commentReadError !== undefined) {
       callback(commentReadError, "", commentReadError.message);
       return undefined as never;
@@ -692,7 +703,7 @@ describe("carrying open off-diff findings", () => {
     priorSummary();
     await postInline();
     const body = decorateBody(
-      "### Resolved since the last review\n\n- `src/access.ts:32` — **Restore the access check.** The guard is back at `abc123:src/access.ts:32`.",
+      "### Resolved since the last review\n\n- `src/access.ts:32` — **Restore the access check.** Fixed: The restored guard at `abc123:src/access.ts:32` rejects unauthorized reads.",
       "summary", fields,
     );
     const { store, harness } = await finishThreadWith(body);

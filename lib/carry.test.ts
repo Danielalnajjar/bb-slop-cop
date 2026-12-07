@@ -340,7 +340,7 @@ describe("the review prompt", () => {
     const carriedFindings = collectCarriedFindings(history(offDiff(ACCESS)), RULE);
     const prompt = buildPrompt({ ...base, carriedFindings });
     expect(prompt).toContain("## OPEN FINDINGS FROM EARLIER REVIEWS");
-    expect(prompt).toContain("read each finding's `path` at the head even when the patch does");
+    expect(prompt).toContain("read each finding's code at the head even when the patch does");
     expect(prompt).toContain("Copy each finding's path and title exactly as given");
     expect(prompt).toContain('"path":"src/access.ts","line":32,"title":"Restore the access check"');
     expect(prompt).toContain(RESOLVED_FINDINGS_HEADING);

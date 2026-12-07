@@ -14,6 +14,7 @@
 import { createHash } from "node:crypto";
 import type { Database } from "./db";
 import { COMMIT_DIFF_OPTIONS, REVIEW_GIT_OPTIONS } from "./review-delta";
+import { baselineAttributionInstructions, hasBaselineEvidence, type ReadSnapshotFile } from "./finding-evidence";
 import { citesLineAt, hasNonBlockingBaselineEvidence, parseFindingBullet } from "./carry";
 import { incompleteReviewReason } from "./verify";
 import type { GhClient } from "./gh";
@@ -485,6 +486,8 @@ check fails, stop without reviewing. End with
 Use this worktree or \`${REVIEW_GIT} show ${head}:PATH\` for source reads, and do not switch
 to another checkout.${earlierSection}
 
+${baselineAttributionInstructions(REVIEW_GIT, base, head)}
+
 ## YOUR REVIEW INSTRUCTIONS
 
 The rule below was written for pull requests. Here "the PR", "the PR head" and
@@ -535,9 +538,11 @@ ${earlierRule}- Give each must-fix finding one bullet: a repo-relative \`path:li
 - \`${NOTES_HEADING}\` is optional. It holds findings below the must-fix bar,
   including any follow-up notes the rule asks for; they never make the verdict
   \`findings\`. Put non-blocking findings the rule labels Pre-existing here,
-  titled \`**Pre-existing (none): Title.**\` with a \`${base}:path:line\` citation.
+  titled \`**Pre-existing (none): Title.**\`. For every Pre-existing finding, cite
+  \`${base}:path:line\` and include one sentence starting \`Unchanged impact:\`
+  explaining why this change did not introduce or worsen it.
   For sensitive classes use \`**Pre-existing (CLASS): Title.**\` under
-  \`${MUST_FIX_HEADING}\`.
+  \`${MUST_FIX_HEADING}\`: money, access, deletion and privacy still block.
 - Under \`${REVIEWED_FILES_HEADING}\`, list every path ${conflictScoped ? "named in the scoped list above" : `\`${nameOnly}\`\n  prints`}, one bullet each, verbatim, and no other path. List a path only after
   you have reviewed its changes.
 - The marker is the last line.`;
@@ -1010,4 +1015,27 @@ export function parseCommitVerdict(
     return incomplete(`the reviewed-files section lists paths outside the range: ${listPreview(extra)}`);
   }
   return { status: verdict, body: message, findings };
+}
+
+/** Commit reviews can gate a land directly, so never accept an unproven baseline label. */
+export async function verifyCommitBaseline(
+  outcome: CommitReviewOutcome,
+  review: Pick<CommitReview, "id" | "baseSha">,
+  read: ReadSnapshotFile,
+): Promise<CommitReviewOutcome> {
+  if (outcome.status === "incomplete") return outcome;
+  for (const item of outcome.findings) {
+    if (item.raisedIn !== review.id) continue;
+    const finding = parseFindingBullet(item.text);
+    if (finding === null || !/^Pre-existing\b/i.test(finding.title)) continue;
+    if (!await hasBaselineEvidence(read, review.baseSha, finding)) {
+      return {
+        status: "incomplete",
+        body: outcome.body,
+        detail: `unverified Pre-existing finding ${item.id}: cite a readable source line at the pinned merge base and explain unchanged impact`,
+        repairable: false,
+      };
+    }
+  }
+  return outcome;
 }

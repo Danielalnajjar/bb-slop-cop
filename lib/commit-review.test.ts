@@ -8,6 +8,7 @@ import {
   createCommitReviewStore,
   parseCommitVerdict,
   type CommitReview,
+  verifyCommitBaseline,
   verifyCommitBranch,
 } from "./commit-review";
 import { MIGRATIONS } from "./db";
@@ -51,6 +52,25 @@ describe("parseCommitVerdict", () => {
       id: "commit_1.N1", severity: "note", state: "open", path: "src/a.ts:3", title: "Name it",
       text: "`src/a.ts:3` — **Name it.** A note, not a must-fix.", raisedIn: "commit_1",
     }] });
+  });
+
+  it("checks that a Pre-existing note cites readable source at the pinned base before passing land", async () => {
+    const note = `- \`src/a.ts:3\` — **Pre-existing (none): Keep the original error.** \`${BASE}:src/a.ts:2\` Unchanged impact: this patch does not change error handling.`;
+    const outcome = parseCommitVerdict(message({ notes: [note] }), REVIEW);
+    const actual = async (sha: string, path: string) =>
+      sha === BASE && path === "src/a.ts" ? ["import { read } from './file';", "return null;"] : null;
+    expect(await verifyCommitBaseline(outcome, REVIEW, actual)).toMatchObject({ status: "pass" });
+    expect(await verifyCommitBaseline(outcome, REVIEW, async () => null)).toMatchObject({ status: "incomplete" });
+  });
+
+  it("keeps a verified Pre-existing privacy finding blocking land", async () => {
+    const finding = `- \`src/a.ts:3\` — **Pre-existing (privacy): Authenticate the read.** \`${BASE}:src/a.ts:1\` Unchanged impact: the same route still reads the record before checking access.`;
+    const outcome = parseCommitVerdict(message({ verdict: "findings", mustFix: [finding] }), REVIEW);
+    expect(await verifyCommitBaseline(outcome, REVIEW, async () => ["return readRecord();"])).toMatchObject({
+      status: "findings", findings: [{ severity: "must-fix", state: "open" }],
+    });
+    const wrongSection = parseCommitVerdict(message({ notes: [finding] }), REVIEW);
+    expect(wrongSection).toMatchObject({ status: "incomplete" });
   });
 
   it("gives each must-fix finding a stable ID", () => {

@@ -4,6 +4,7 @@
 // marker every posted body must carry, because verification matches on them. In
 // shadow mode it forbids posting entirely and asks for the review as text, so
 // the same rule can be dry-run before it is ever visible on a PR.
+import { baselineAttributionInstructions } from "./finding-evidence";
 import { formatCarriedFindings, type CarriedFinding } from "./carry";
 import { buildMarker, buildHeader, OFF_DIFF_FINDINGS_HEADING, PRE_EXISTING_FINDINGS_HEADING, RESOLVED_FINDINGS_HEADING } from "./marker";
 import { formatPriorComments, type PriorComment } from "./prior";
@@ -139,11 +140,14 @@ short explanation. For example:
 
     - \`src/scroll.ts:42\` — **Preserve the saved scroll position.** The reset drops it.
 
-List any verified non-blocking findings the rule labels Pre-existing under
-\`${PRE_EXISTING_FINDINGS_HEADING}\`, not inline. Title each bullet
-\`**Pre-existing (none): Title.**\` and cite \`${pullRequest.baseRefOid}:path:line\`.
-Use \`**Pre-existing (CLASS): Title.**\` for a sensitive Pre-existing finding
-and include it in the blocking output instead.
+Put newly identified Pre-existing findings under
+\`${PRE_EXISTING_FINDINGS_HEADING}\`, never inline, so SlopCop can verify the
+citation before publishing. Use \`**Pre-existing (CLASS): Title.**\` where CLASS
+is money, access, deletion, privacy, or none. Include the finding's original
+severity in the title. Cite \`${pullRequest.baseRefOid}:path:line\`, then write one
+sentence starting \`Unchanged impact:\` that says why the PR's own changes do not
+introduce or worsen the defect. Money, access, deletion and privacy findings
+still block. Never lower severity because of this tag.
 
 List carried findings verified fixed at the current head under this heading,
 with a \`${pullRequest.headRefOid}:path:line\` citation and what fixed each one:
@@ -261,6 +265,8 @@ If any check fails, stop without reviewing or posting to GitHub. End with
 \`Review incomplete: <input check failure>\` as plain text, without a SlopCop
 header or marker. This is not a no-findings result. Recheck HEAD and tracked
 cleanliness before posting findings or returning a clean review.
+
+${baselineAttributionInstructions(reviewGit, base, head)}
 
 ## YOUR REVIEW INSTRUCTIONS
 
