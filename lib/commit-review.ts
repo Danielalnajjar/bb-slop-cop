@@ -549,11 +549,22 @@ ${earlierRule}- Give each must-fix finding one bullet: a repo-relative \`path:li
 }
 
 /** One short follow-up turn when a completed thread's final message failed format validation. */
+export function formatCommitReviewDuration(seconds: number): string {
+  const whole = Math.max(0, Math.floor(seconds));
+  if (whole < 60) return `${whole}s`;
+  const minutes = Math.floor(whole / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const rem = minutes % 60;
+  return rem === 0 ? `${hours}h` : `${hours}h ${rem}m`;
+}
+
 export function buildFormatRepairPrompt(
   review: CommitReview,
   prior: CommitReview | null,
   detail: string,
   lockedVerdict: CommitVerdict = "pass",
+  now = Date.now(),
 ): string {
   const hasPrior = prior !== null;
   const earlier = hasPrior ? openMustFix(prior) : [];
@@ -563,7 +574,8 @@ export function buildFormatRepairPrompt(
   const mustFixExample = lockedVerdict === "findings"
     ? "    - `path:line` — **Title.** Keep each must-fix finding from your previous turn."
     : "    None.";
-  return `Your previous final message could not be parsed by SlopCop: ${detail}
+  const elapsedSeconds = Math.max(0, Math.floor((now - review.startedAt) / 1000));
+  return `Your previous final message could not be parsed by SlopCop (elapsed ${formatCommitReviewDuration(elapsedSeconds)}; format repair retry 1 of 1): ${detail}
 
 Do not re-run the review or inspect files again. Reformat your exact verdict,
 findings, notes, and reviewed paths into a final message matching this exact

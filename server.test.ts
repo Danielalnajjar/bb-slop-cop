@@ -6,6 +6,7 @@ import {
   makeTurnFailedEvent,
 } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
+import { createCommitReviewStore } from "./lib/commit-review";
 import { createStore } from "./lib/db";
 import type { Run } from "./lib/types";
 
@@ -230,6 +231,65 @@ describe("review retry lifecycle", () => {
     expect(harness.inspection.sdk.callsTo("threads.archive")).toEqual([
       [{ threadId: THREAD_ID }],
     ]);
+    await harness.lifecycle.dispose();
+  });
+});
+
+describe("commit-review show timing", () => {
+  it("reports elapsed time, format repair count, and wait limit in json and text outputs", async () => {
+    const { bb, harness } = await setup();
+    const commitReviews = createCommitReviewStore(bb.storage.database() as never);
+    const now = Date.now();
+    commitReviews.insert({
+      id: "commit_timing_1",
+      ruleId: "rule_1",
+      ruleName: "restraint-review",
+      repo: "acme/widgets",
+      changeKey: "branch-timing",
+      policy: "policy_1",
+      patchId: null,
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+      branch: "branch-timing",
+      mode: "full",
+      priorReviewId: null,
+      interdiffTree: null,
+      scopeNote: null,
+      files: ["src/a.ts"],
+      diffDelivery: "attached",
+      status: "running",
+      verdict: null,
+      findings: [],
+      body: null,
+      detail: null,
+      threadId: THREAD_ID,
+      provider: "codex",
+      model: "gpt-test",
+      modelSource: "requested",
+      repairAttempted: false,
+      repairMinVerdict: null,
+      repairRequestedAt: null,
+      repairSourceHash: null,
+      startedAt: now - 125_000,
+      finishedAt: null,
+    });
+
+    const jsonReply = await harness.behavior.runCli([
+      "commit-review", "show", "commit_timing_1", "--wait", "0", "--json",
+    ]);
+    expect(jsonReply.exitCode).toBe(0);
+    const parsed = JSON.parse(jsonReply.stdout);
+    expect(parsed.elapsedSeconds).toBeGreaterThanOrEqual(125);
+    expect(parsed.waitElapsedSeconds).toBe(0);
+    expect(parsed.waitLimitSeconds).toBe(0);
+    expect(parsed.repairAttempt).toBe(0);
+    expect(parsed.maxRepairAttempts).toBe(1);
+
+    const textReply = await harness.behavior.runCli([
+      "commit-review", "show", "commit_timing_1", "--wait", "0",
+    ]);
+    expect(textReply.exitCode).toBe(0);
+    expect(textReply.stdout).toMatch(/timing: elapsed 2m; format repair 0 of 1; waited 0s of 0s/);
     await harness.lifecycle.dispose();
   });
 });
