@@ -382,8 +382,14 @@ describe("buildCommitPrompt", () => {
     expect(prompt).toContain("merge-tree --write-tree --name-only --no-messages");
     expect(prompt).toContain("must exit 1 (expected conflict)");
     expect(prompt).toContain("Conflicted reverted to");
-    const repair = buildFormatRepairPrompt(review, prior, "unreadable verdict: notes", "findings");
-    expect(repair).toContain("unreadable verdict: notes");
+    const repair = buildFormatRepairPrompt(
+      { ...review, startedAt: 1_700_000_000_000 },
+      prior,
+      "unreadable verdict: notes",
+      "findings",
+      1_700_000_000_000 + 4 * 60_000,
+    );
+    expect(repair).toContain("(elapsed 4m; format repair retry 1 of 1): unreadable verdict: notes");
     expect(repair).toContain("list only the exact paths you already reviewed");
     expect(repair).toContain("- commit_0.F1 — resolved|open");
     expect(repair).toContain("- commit_0.F2 — resolved|open");

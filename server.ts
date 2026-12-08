@@ -25,6 +25,7 @@ import {
   createCommitReviewStore,
   FOLLOW_UP_MAX_FILE_RATIO,
   FOLLOW_UP_MAX_LINES,
+  formatCommitReviewDuration,
   hashVerdictBody,
   openMustFix,
   parseCommitVerdict,
@@ -3127,7 +3128,12 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  function commitReviewOutput(review: CommitReview) {
+  function commitReviewOutput(
+    review: CommitReview,
+    wait?: { elapsedSeconds: number; limitSeconds: number },
+    now = Date.now(),
+  ) {
+    const elapsedSeconds = Math.max(0, Math.floor(((review.finishedAt ?? now) - review.startedAt) / 1000));
     return {
       id: review.id,
       repo: review.repo,
@@ -3155,13 +3161,24 @@ export default async function plugin(bb: BbPluginApi) {
       diffDelivery: review.diffDelivery,
       startedAt: review.startedAt,
       finishedAt: review.finishedAt,
+      elapsedSeconds,
+      repairAttempt: review.repairAttempted ? 1 : 0,
+      maxRepairAttempts: 1,
+      ...(wait === undefined ? {} : { waitElapsedSeconds: wait.elapsedSeconds, waitLimitSeconds: wait.limitSeconds }),
     };
   }
 
-  function describeCommitReview(review: CommitReview): string {
+  function describeCommitReview(
+    review: CommitReview,
+    wait?: { elapsedSeconds: number; limitSeconds: number },
+    now = Date.now(),
+  ): string {
+    const elapsedSeconds = Math.max(0, Math.floor(((review.finishedAt ?? now) - review.startedAt) / 1000));
+    const timing = `timing: elapsed ${formatCommitReviewDuration(elapsedSeconds)}; format repair ${review.repairAttempted ? 1 : 0} of 1${wait === undefined ? "" : `; waited ${wait.elapsedSeconds}s of ${wait.limitSeconds}s`}`;
     const lines = [
       `${review.id}  ${review.status}  ${review.mode}  ${review.ruleName}  ${review.repo}  change ${review.changeKey}`,
       `head ${review.headSha}  base ${review.baseSha}  (${review.files.length} paths, branch ${review.branch})`,
+      timing,
       ...(review.priorReviewId === null ? [] : [`follows: ${review.priorReviewId}`]),
       ...(review.scopeNote === null ? [] : [`scope: ${review.scopeNote}`]),
       ...(review.diffDelivery === "worktree" ? ["diff: too large to attach; the reviewer read it from Git"] : []),
@@ -3541,8 +3558,8 @@ export default async function plugin(bb: BbPluginApi) {
             if (given === undefined || given.startsWith("--")) throw new Error(`--${name} needs a value`);
             return given;
           };
-          const print = (review: CommitReview) =>
-            ok(json ? JSON.stringify(commitReviewOutput(review), null, 2) : describeCommitReview(review));
+          const print = (review: CommitReview, wait?: { elapsedSeconds: number; limitSeconds: number }) =>
+            ok(json ? JSON.stringify(commitReviewOutput(review, wait), null, 2) : describeCommitReview(review, wait));
           const find = (id: string | undefined) => {
             const review = id === undefined || id.startsWith("--") ? null : commitReviews.get(id);
             if (review === null) throw new Error(`no commit review '${id ?? ""}'`);
@@ -3572,25 +3589,31 @@ export default async function plugin(bb: BbPluginApi) {
           if (sub === "show") {
             let review = find(argv[2]);
             const waitFlag = value("wait");
+            let wait: { elapsedSeconds: number; limitSeconds: number } | undefined;
             if (waitFlag !== undefined) {
               const seconds = Number(waitFlag);
               if (!Number.isInteger(seconds) || seconds < 0 || seconds > COMMIT_REVIEW_MAX_WAIT_SECONDS) {
                 return fail(`--wait must be a whole number of seconds from 0 to ${COMMIT_REVIEW_MAX_WAIT_SECONDS}`);
               }
-              const deadline = Date.now() + seconds * 1000;
+              const waitStartedAt = Date.now();
+              const deadline = waitStartedAt + seconds * 1000;
               while (review.status === "running" && Date.now() < deadline) {
                 await sleep(Math.min(1000, deadline - Date.now()), watcherSignal);
                 review = commitReviews.get(review.id)!;
               }
+              wait = {
+                elapsedSeconds: Math.max(0, Math.floor((Date.now() - waitStartedAt) / 1000)),
+                limitSeconds: seconds,
+              };
             }
-            return print(review);
+            return print(review, wait);
           }
           if (sub === "cancel") return print(await cancelCommitReview(find(argv[2])));
           if (sub === undefined || sub === "list") {
             const limit = Number(value("limit") ?? 20);
             if (!Number.isInteger(limit) || limit < 1) return fail("--limit must be a positive whole number");
             const reviews = commitReviews.list(limit);
-            if (json) return ok(JSON.stringify(reviews.map(commitReviewOutput), null, 2));
+            if (json) return ok(JSON.stringify(reviews.map(review => commitReviewOutput(review)), null, 2));
             if (reviews.length === 0) return ok("No commit reviews yet.");
             return ok(reviews.map(review =>
               `${review.id}  ${review.status}  ${review.ruleName}  ${review.headSha.slice(0, 12)}  base ${review.baseSha.slice(0, 12)}`,
