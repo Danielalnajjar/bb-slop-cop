@@ -1,13 +1,20 @@
 import type { CarriedFinding } from "./carry";
 import type { GhClient } from "./gh";
 
-/** A review citation is an immutable snapshot, not a moving PR line anchor. */
+/**
+ * A review citation is an immutable snapshot, not a moving PR line anchor.
+ * `sha:path:12-40` cites the first line of that span. A reversed span is not a citation.
+ */
 export function citedLines(text: string, sha: string): { path: string; line: number }[] {
   return [...text.matchAll(/`([^`\r\n]+)`/g)].flatMap((match) => {
     const location = match[1]!;
     if (!location.startsWith(`${sha}:`)) return [];
-    const parsed = /^(.+):([1-9]\d*)$/.exec(location.slice(sha.length + 1));
-    return parsed === null ? [] : [{ path: parsed[1]!, line: Number(parsed[2]) }];
+    const parsed = /^(.+):([1-9]\d*)(?:[-–]([1-9]\d*))?$/.exec(location.slice(sha.length + 1));
+    if (parsed === null) return [];
+    const line = Number(parsed[2]);
+    const end = parsed[3] === undefined ? line : Number(parsed[3]);
+    if (end < line) return [];
+    return [{ path: parsed[1]!, line }];
   });
 }
 

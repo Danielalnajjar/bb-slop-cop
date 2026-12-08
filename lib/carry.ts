@@ -47,6 +47,39 @@ export function hasNonBlockingBaselineEvidence(text: string, base: string | null
   return base != null && /^Pre-existing \(none\): /i.test(parseFindingBullet(text)?.title ?? "") && citesLineAt(text, base);
 }
 
+const BARE_LINE = /`[^`\r\n]*[./][^`\r\n]*:[1-9]\d*(?:[-–][1-9]\d*)?`/;
+
+/**
+ * A resolved earlier finding cites the new head when one backtick is
+ * `sha:path:line` (or a line span), or when the bullet names that exact head
+ * and separately cites a `path:line`. A path line with no head SHA is not enough.
+ */
+export function citesResolvedHeadLine(text: string, sha: string): boolean {
+  if (citesLineAt(text, sha)) return true;
+  if (!new RegExp(`(?:^|[^0-9a-f])${sha}(?:[^0-9a-f]|$)`).test(text)) return false;
+  return BARE_LINE.test(text);
+}
+
+function isPreExistingAbsence(title: string, text: string): boolean {
+  if (BARE_LINE.test(text)) return false;
+  if (/^Pre-existing\s*:\s*none proven$/i.test(title)) return true;
+  if (!/^Pre-existing$/i.test(title)) return false;
+  const rest = text.replace(/^\s*(?:[-*+]\s+)?(?:\*\*Pre-existing:?\*\*:?\s*)/i, "");
+  return /^none proven\b/i.test(rest.trim());
+}
+
+/**
+ * A Notes bullet still needs class `none` and a pinned merge-base line when it
+ * is a Pre-existing defect. A hyphenated word such as "Pre-existing-path", and
+ * a note that only says none was proven, are not that defect.
+ */
+export function isUncitedPreExistingNote(text: string, base: string | null | undefined): boolean {
+  const title = parseFindingBullet(text)?.title ?? "";
+  if (!/^Pre-existing(?![\w-])/i.test(title)) return false;
+  if (isPreExistingAbsence(title, text)) return false;
+  return !hasNonBlockingBaselineEvidence(text, base);
+}
+
 function stripSuffix(text: string): string {
   const trimmed = text.trim();
   return trimmed.endsWith(CARRIED_SUFFIX) ? trimmed.slice(0, -CARRIED_SUFFIX.length).trimEnd() : trimmed;

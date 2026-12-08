@@ -15,7 +15,7 @@ import { createHash } from "node:crypto";
 import type { Database } from "./db";
 import { COMMIT_DIFF_OPTIONS, REVIEW_GIT_OPTIONS } from "./review-delta";
 import { baselineAttributionInstructions, hasBaselineEvidence, type ReadSnapshotFile } from "./finding-evidence";
-import { citesLineAt, hasNonBlockingBaselineEvidence, parseFindingBullet } from "./carry";
+import { citesResolvedHeadLine, isUncitedPreExistingNote, parseFindingBullet } from "./carry";
 import { incompleteReviewReason } from "./verify";
 import type { GhClient } from "./gh";
 import type { Rule } from "./types";
@@ -958,7 +958,7 @@ export function parseCommitVerdict(
       const finding = byId.get(match[1]!);
       if (finding === undefined) return incomplete(`the earlier-findings section names unknown finding ${match[1]}`);
       if (settled.has(finding.id)) return incomplete(`earlier finding ${finding.id} is listed twice`);
-      if (match[2]!.toLowerCase() === "resolved" && !citesLineAt(match[3]!, review.headSha)) {
+      if (match[2]!.toLowerCase() === "resolved" && !citesResolvedHeadLine(match[3]!, review.headSha)) {
         return incomplete(`earlier finding ${finding.id} has no new-head line citation`, true);
       }
       settled.add(finding.id);
@@ -981,7 +981,7 @@ export function parseCommitVerdict(
     const noteBullets = readBullets(notes);
     if (noteBullets === "invalid") return incomplete("the notes section must be bullets or only 'None.'");
     const listedNotes = noteBullets === "none" ? [] : noteBullets;
-    if (listedNotes.some(text => /^Pre-existing\b/i.test(parseFindingBullet(text)?.title ?? "") && !hasNonBlockingBaselineEvidence(text, review.baseSha))) {
+    if (listedNotes.some(text => isUncitedPreExistingNote(text, review.baseSha))) {
       return incomplete("a non-blocking Pre-existing finding needs class none and a pinned merge-base line citation", true);
     }
     listedNotes.forEach((text, index) => findings.push(toFinding(text, `${review.id}.N${index + 1}`, "note", review.id)));
