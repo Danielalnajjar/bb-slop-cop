@@ -63,6 +63,32 @@ describe("parseCommitVerdict", () => {
     expect(await verifyCommitBaseline(outcome, REVIEW, async () => null)).toMatchObject({ status: "incomplete" });
   });
 
+  it("accepts a pinned line span as the baseline citation", async () => {
+    const note = `- \`src/a.ts:3\` — **Pre-existing (none): Keep the original error.** \`${BASE}:src/a.ts:2-4\` Unchanged impact: this patch does not change error handling.`;
+    const outcome = parseCommitVerdict(message({ notes: [note] }), REVIEW);
+    expect(outcome.status).toBe("pass");
+    const actual = async (sha: string, path: string) =>
+      sha === BASE && path === "src/a.ts" ? ["import { read } from './file';", "return null;", "export {};"] : null;
+    expect(await verifyCommitBaseline(outcome, REVIEW, actual)).toMatchObject({ status: "pass" });
+  });
+
+  it("accepts a note that is not a Pre-existing defect", () => {
+    const hyphenated = "- `src/a.ts:3` — **Pre-existing-path branch is a deferred cleanup.** The branch stays until the next cleanup.";
+    const bare = "- Pre-existing: none proven.";
+    const bold = `- **Pre-existing:** none proven at the pinned base \`${BASE}\`.`;
+    expect(parseCommitVerdict(message({ notes: [hyphenated] }), REVIEW).status).toBe("pass");
+    expect(parseCommitVerdict(message({ notes: [bare] }), REVIEW).status).toBe("pass");
+    expect(parseCommitVerdict(message({ notes: [bold] }), REVIEW).status).toBe("pass");
+  });
+
+  it("still refuses a Pre-existing defect note without class none and a pinned line", () => {
+    const note = "- `src/a.ts:3` — **Pre-existing: stores the email.** The repeat row keeps it.";
+    expect(parseCommitVerdict(message({ notes: [note] }), REVIEW)).toMatchObject({
+      status: "incomplete",
+      detail: expect.stringContaining("class none"),
+    });
+  });
+
   it("keeps a verified Pre-existing privacy finding blocking land", async () => {
     const finding = `- \`src/a.ts:3\` — **Pre-existing (privacy): Authenticate the read.** \`${BASE}:src/a.ts:1\` Unchanged impact: the same route still reads the record before checking access.`;
     const outcome = parseCommitVerdict(message({ verdict: "findings", mustFix: [finding] }), REVIEW);
@@ -234,6 +260,33 @@ describe("parseCommitVerdict for a follow-up", () => {
   it("accepts a reason continued on the next line", () => {
     const body = followUp("pass", ["- commit_1.F1 — resolved —", `  charges once now at \`${FOLLOW.headSha}:src/a.ts:1\`.`, "- commit_0.F2 — resolved: fixed"]);
     expect(parseCommitVerdict(body, FOLLOW, EARLIER).status).toBe("pass");
+  });
+
+  it("accepts a resolved finding that cites a new-head line span", () => {
+    const body = followUp("pass", [
+      `- commit_1.F1 — resolved — \`${FOLLOW.headSha}:src/a.ts:121-126\` sets isDone from the last page.`,
+      `- commit_0.F2 — resolved — \`${FOLLOW.headSha}:src/b.ts:4\` checks the owner.`,
+    ], ["None."], false);
+    expect(parseCommitVerdict(body, FOLLOW, EARLIER).status).toBe("pass");
+  });
+
+  it("accepts a resolved finding that names the new head and cites a path line separately", () => {
+    const body = followUp("pass", [
+      `- commit_1.F1 — resolved — \`src/a.ts:17\` now returns row numbers. The words are gone from \`${FOLLOW.headSha}:src/a.ts\`.`,
+      `- commit_0.F2 — resolved — \`${FOLLOW.headSha}:src/b.ts:2\` checks the owner.`,
+    ], ["None."], false);
+    expect(parseCommitVerdict(body, FOLLOW, EARLIER).status).toBe("pass");
+  });
+
+  it("still refuses a resolved finding that cites a path line without the new head", () => {
+    const body = followUp("pass", [
+      "- commit_1.F1 — resolved — `src/a.ts:17` now returns row numbers.",
+      `- commit_0.F2 — resolved — \`${FOLLOW.headSha}:src/b.ts:2\` checks the owner.`,
+    ], ["None."], false);
+    expect(parseCommitVerdict(body, FOLLOW, EARLIER)).toMatchObject({
+      status: "incomplete",
+      detail: expect.stringContaining("commit_1.F1 has no new-head line citation"),
+    });
   });
 
   it("does not close from an author claim without a pinned-head citation", () => {
