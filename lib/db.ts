@@ -195,6 +195,9 @@ export const MIGRATIONS: string[] = [
   `ALTER TABLE commit_reviews ADD COLUMN repair_requested_at INTEGER`,
   `ALTER TABLE commit_reviews ADD COLUMN repair_source_hash TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_commit_reviews_exact ON commit_reviews(rule_id, repo, policy, base_sha, head_sha, started_at DESC)`,
+  `ALTER TABLE rules ADD COLUMN pipeline TEXT NOT NULL DEFAULT 'single'`,
+  `ALTER TABLE commit_reviews ADD COLUMN stage TEXT NOT NULL DEFAULT 'single'`,
+  `ALTER TABLE commit_reviews ADD COLUMN finder_candidates TEXT`,
 ];
 
 type Row = Record<string, unknown>;
@@ -267,6 +270,9 @@ export function rowToRule(row: Row): Rule {
     visibility: text(row, "visibility", "visible") === "hidden"
       ? "hidden"
       : "visible",
+    pipeline: text(row, "pipeline", "single") === "finder-verifier"
+      ? "finder-verifier"
+      : "single",
     createdAt: num(row, "created_at"),
     updatedAt: num(row, "updated_at"),
   };
@@ -417,8 +423,8 @@ export function createStore(db: Database) {
       db.prepare(
         `INSERT INTO rules (id, name, repo, enabled, mode, triggers, conditions,
            author_trust, prompt, request, dedupe, visibility,
-           created_at, updated_at, settle_minutes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           created_at, updated_at, settle_minutes, pipeline)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name, repo = excluded.repo, enabled = excluded.enabled,
            mode = excluded.mode, triggers = excluded.triggers,
@@ -426,7 +432,7 @@ export function createStore(db: Database) {
            prompt = excluded.prompt, request = excluded.request,
            dedupe = excluded.dedupe,
            visibility = excluded.visibility, updated_at = excluded.updated_at,
-           settle_minutes = excluded.settle_minutes`,
+           settle_minutes = excluded.settle_minutes, pipeline = excluded.pipeline`,
       ).run(
         rule.id,
         rule.name,
@@ -443,6 +449,7 @@ export function createStore(db: Database) {
         rule.createdAt,
         rule.updatedAt,
         rule.settleMinutes,
+        rule.pipeline ?? "single",
       );
       discardWaiting("rule_id = ? AND (repo != ? OR ? = 0)",
         [rule.id, rule.repo, rule.enabled ? 1 : 0], "rule disabled or moved to a different repository");

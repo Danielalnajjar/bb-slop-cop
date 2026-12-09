@@ -1,12 +1,16 @@
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import {
+  buildCommitFinderPrompt,
   buildCommitPrompt,
+  buildCommitVerifierPrompt,
   buildFormatRepairPrompt,
+  buildZeroCandidatePassBody,
   commitMarker,
   commitPolicy,
   createCommitReviewStore,
   parseCommitVerdict,
+  parseFinderCandidates,
   type CommitReview,
   verifyCommitBaseline,
   verifyCommitBranch,
@@ -423,5 +427,82 @@ describe("commitReviewStore extensions", () => {
     expect(store.findExactVerdict("rule_1", "acme/widgets", policy, BASE, HEAD)?.id).toBe("commit_exact");
     expect(store.findExactVerdict("rule_1", "acme/other", policy, BASE, HEAD)).toBeNull();
     expect(store.countActivePolicyPriors("rule_1", policy)).toEqual({ changeKeys: 1, reviews: 1 });
+  });
+
+  it("keeps commitPolicy identical for single and distinct for finder-verifier", () => {
+    const legacy = commitPolicy({ prompt: "Flag bugs.", request: null });
+    const explicitSingle = commitPolicy({ prompt: "Flag bugs.", request: null, pipeline: "single" });
+    const finderVerifier = commitPolicy({ prompt: "Flag bugs.", request: null, pipeline: "finder-verifier" });
+    expect(explicitSingle).toBe(legacy);
+    expect(finderVerifier).not.toBe(legacy);
+  });
+
+  it("persists stage and finderCandidates and atomically advances finder -> verifier once", () => {
+    const db = new Database(":memory:");
+    for (const sql of MIGRATIONS) db.exec(sql);
+    const store = createCommitReviewStore(db as never);
+    const policy = commitPolicy({ prompt: "p", request: null, pipeline: "finder-verifier" });
+    store.insert({
+      id: "commit_fv", ruleId: "rule_1", ruleName: "pr-review", repo: "acme/widgets",
+      changeKey: "branch-fv", policy, patchId: null, headSha: HEAD, baseSha: BASE, branch: "branch-fv",
+      mode: "full", priorReviewId: null, interdiffTree: null, scopeNote: null, files: ["src/a.ts"],
+      diffDelivery: "attached", status: "running", verdict: null, findings: [], body: null, detail: null,
+      threadId: "thr_finder", provider: "codex", model: "gpt-test", modelSource: "requested",
+      repairAttempted: false, repairMinVerdict: null, repairRequestedAt: null,
+      stage: "finder", finderCandidates: null, startedAt: Date.now(), finishedAt: null,
+    });
+    expect(store.get("commit_fv")).toMatchObject({ stage: "finder", finderCandidates: null, threadId: "thr_finder" });
+    const candidates = [{ file: "src/a.ts", line: 10, title: "Double charge", mechanism: "Retry loops without idempotency", quote: "charge()" }];
+    expect(store.advanceToVerifier("commit_fv", candidates, null)).toBe(true);
+    expect(store.advanceToVerifier("commit_fv", candidates, null)).toBe(false);
+    expect(store.get("commit_fv")).toMatchObject({ stage: "verifier", finderCandidates: candidates, threadId: null });
+  });
+});
+
+describe("finder-verifier helpers", () => {
+  it("parses valid finder JSON and fails closed on malformed or incomplete output", () => {
+    expect(parseFinderCandidates('{"candidates":[]}')).toEqual({ ok: true, candidates: [] });
+    expect(parseFinderCandidates('```json\n{"candidates":[{"file":"src/a.ts","line":12,"title":"Leak","mechanism":"Never closed","quote":"open()"}]}\n```')).toEqual({
+      ok: true,
+      candidates: [{ file: "src/a.ts", line: 12, title: "Leak", mechanism: "Never closed", quote: "open()" }],
+    });
+    expect(parseFinderCandidates('{"candidates":[{"file":"src/a.ts","line":null,"title":"Missing guard","mechanism":"Unchecked","quote":"x"}]}')).toEqual({
+      ok: true,
+      candidates: [{ file: "src/a.ts", line: null, title: "Missing guard", mechanism: "Unchecked", quote: "x" }],
+    });
+    expect(parseFinderCandidates("")).toMatchObject({ ok: false });
+    expect(parseFinderCandidates("Review incomplete: HEAD mismatch")).toMatchObject({ ok: false, detail: expect.stringContaining("HEAD mismatch") });
+    expect(parseFinderCandidates("Sure! Here is the JSON:\n{\"candidates\":[]}")).toMatchObject({ ok: false });
+    expect(parseFinderCandidates("{}")).toMatchObject({ ok: false });
+    expect(parseFinderCandidates('{"candidates":[{"file":"src/a.ts"}]}')).toMatchObject({ ok: false });
+    expect(parseFinderCandidates("[]")).toMatchObject({ ok: false });
+  });
+
+  it("builds Stage 1 finder, Stage 2 verifier, and zero-candidate pass bodies", () => {
+    const review = {
+      ...REVIEW, repo: "acme/widgets", branch: "b", mode: "full", stage: "finder", finderCandidates: null,
+    } as CommitReview;
+    const rule = { name: "pr-review", prompt: "Flag money bugs." } as Rule;
+    const finderPrompt = buildCommitFinderPrompt(rule, review, null, "slopcop-commit_1.patch", "slopcop-commit_1-prepack.md");
+    expect(finderPrompt).toContain("Stage 1 Finder");
+    expect(finderPrompt).toContain("slopcop-commit_1.patch");
+    expect(finderPrompt).toContain("slopcop-commit_1-prepack.md");
+    expect(finderPrompt).toContain('{"candidates":[]}');
+
+    const verifierPrompt = buildCommitVerifierPrompt(rule, review, null, [
+      { file: "src/a.ts", line: 4, title: "Double charge", mechanism: "Retry lacks key", quote: "charge()" },
+    ]);
+    expect(verifierPrompt).toContain("Stage 2 Verifier");
+    expect(verifierPrompt).toContain("Do NOT re-scan the full diff");
+    expect(verifierPrompt).toContain("Double charge");
+    expect(verifierPrompt).not.toContain("slopcop-commit_1.patch");
+
+    const passBody = buildZeroCandidatePassBody(REVIEW);
+    expect(passBody).toContain("SlopCop commit verdict: pass");
+    expect(passBody).toContain("## Must-fix findings\n\nNone.");
+    expect(passBody).toContain("- src/a.ts");
+    expect(passBody).toContain("- src/b.ts");
+    expect(passBody).toContain("<!-- slopcop-pipeline: finder-verifier stage2=skipped candidates=0 -->");
+    expect(passBody.endsWith(commitMarker(REVIEW, "pass"))).toBe(true);
   });
 });

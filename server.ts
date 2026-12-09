@@ -18,8 +18,11 @@ import { buildPrompt, buildThreadTitle, type DispatchContext } from "./lib/dispa
 import { buildReviewEnvironment, pinnedReviewEnvironment, resolveReviewMachine } from "./lib/review-input";
 import {
   assertSha,
+  buildCommitFinderPrompt,
   buildCommitPrompt,
+  buildCommitVerifierPrompt,
   buildFormatRepairPrompt,
+  buildZeroCandidatePassBody,
   COMMIT_REVIEW_MAX_WAIT_SECONDS,
   commitPolicy,
   createCommitReviewStore,
@@ -29,9 +32,11 @@ import {
   hashVerdictBody,
   openMustFix,
   parseCommitVerdict,
+  parseFinderCandidates,
   verifyCommitBaseline,
   verifyCommitBranch,
   type CommitReview,
+  type CommitReviewStage,
   type CommitReviewer,
   type CommitReviewOutcome,
 } from "./lib/commit-review";
@@ -100,6 +105,7 @@ import {
   gateNameSchema,
   settleMinutesSchema,
   ruleModeSchema,
+  rulePipelineSchema,
   threadRequestSchema,
   triggerSchema,
   visibilitySchema,
@@ -128,6 +134,7 @@ const ruleInputSchema = z.object({
   dedupe: dedupeSchema.default("once_per_pr"),
   settleMinutes: settleMinutesSchema.default(0),
   visibility: visibilitySchema.default("visible"),
+  pipeline: rulePipelineSchema.default("single"),
 });
 
 const gateInputSchema = z.object({
@@ -155,6 +162,7 @@ const ruleOutputSchema = z.object({
   dedupe: z.string(),
   settleMinutes: z.number(),
   visibility: z.string(),
+  pipeline: z.string(),
   createdAt: z.number(),
   updatedAt: z.number(),
   dangerous: z.boolean(),
@@ -2665,12 +2673,137 @@ export default async function plugin(bb: BbPluginApi) {
     await waitForWork(() => archiveReviewThread(bb, threadId));
   }
 
+  async function finishFinderStage(
+    review: CommitReview,
+    finalMessage: string | null,
+    noVerdict: string | null,
+  ): Promise<void> {
+    const finishAndClean = async (outcome: CommitReviewOutcome): Promise<void> => {
+      let reviewer: CommitReviewer = { provider: null, model: null, modelSource: null };
+      try {
+        reviewer = await commitReviewer(review);
+      } catch (error) {
+        watcherSignal?.throwIfAborted();
+      }
+      if (commitReviews.finish(review.id, outcome, reviewer)) {
+        commitReadFailures.delete(review.id);
+        bb.log.info(
+          `commit review ${review.id} (${review.ruleName} ${review.repo}@${review.headSha.slice(0, 12)}): ${outcome.status}${
+            outcome.status === "incomplete" ? ` — ${outcome.detail}` : ""
+          }`,
+        );
+        announce();
+      }
+      await cleanUpCommitThread(review.threadId, false);
+    };
+
+    if (noVerdict !== null) {
+      await finishAndClean({ status: "incomplete", detail: noVerdict, body: finalMessage });
+      return;
+    }
+    const prior = review.priorReviewId === null ? null : commitReviews.get(review.priorReviewId);
+    if (review.priorReviewId !== null && prior === null) {
+      await finishAndClean({ status: "incomplete", detail: `the earlier review ${review.priorReviewId} is gone`, body: finalMessage });
+      return;
+    }
+    const parsed = parseFinderCandidates(finalMessage);
+    if (!parsed.ok) {
+      await finishAndClean({ status: "incomplete", detail: parsed.detail, body: finalMessage });
+      return;
+    }
+    const priorOpenMustFix = prior === null ? [] : openMustFix(prior);
+    if (parsed.candidates.length === 0 && priorOpenMustFix.length === 0) {
+      const passBody = buildZeroCandidatePassBody(review);
+      const outcome = await waitForWork(() => verifyCommitBaseline(
+        { status: "pass", body: passBody, findings: [] },
+        review,
+        snapshotFiles(gh, review.repo),
+      ));
+      await finishAndClean(outcome);
+      return;
+    }
+
+    const rule = store.getRule(review.ruleId);
+    if (rule === null || rule.request === null) {
+      await finishAndClean({
+        status: "incomplete",
+        detail: "rule or agent configuration is no longer available for Stage 2 verification",
+        body: finalMessage,
+      });
+      return;
+    }
+
+    if (!commitReviews.advanceToVerifier(review.id, parsed.candidates, null)) {
+      return;
+    }
+    commitStarting.add(review.id);
+    try {
+      await cleanUpCommitThread(review.threadId, false);
+      const { defaultThreadSection } = await readSettings();
+      const sectionId = resolveThreadSectionId(
+        defaultThreadSection,
+        defaultThreadSection.length > 0
+          ? await waitForWork(() => bb.sdk.threadSections.list())
+          : [],
+      );
+      const request = rule.request;
+      const environment = await waitForWork(() => pinnedReviewEnvironment(bb.sdk, request, review.headSha));
+      const verifierReview = commitReviews.get(review.id) ?? {
+        ...review,
+        stage: "verifier" as const,
+        finderCandidates: parsed.candidates,
+        threadId: null,
+      };
+      const prompt = buildCommitVerifierPrompt(rule, verifierReview, prior, parsed.candidates);
+      const thread = await waitForWork(() => bb.sdk.threads.spawn({
+        ...spawnExecution(request),
+        environment,
+        prompt,
+        title: `SlopCop commit verifier: ${rule.name} — ${review.headSha.slice(0, 12)} [${review.id}:verifier]`,
+        visibility: rule.visibility,
+        ...(sectionId === undefined ? {} : { sectionId }),
+      } as never));
+      const threadId = (thread as { id: string }).id;
+      commitReviews.setThread(review.id, threadId);
+      commitReadFailures.delete(review.id);
+      announce();
+      bb.log.info(
+        `started Stage 2 verifier for commit review ${review.id} (${parsed.candidates.length} candidate(s), ${priorOpenMustFix.length} open prior) -> ${threadId}`,
+      );
+      const current = commitReviews.get(review.id)!;
+      if (current.status !== "running") {
+        await cleanUpCommitThread(threadId, true);
+        return;
+      }
+      const pending = pendingFinish.get(threadId);
+      pendingFinish.delete(threadId);
+      if (pending !== undefined) {
+        await finishRun(threadId, pending.finalMessage, pending.noVerdict);
+      }
+    } catch (error) {
+      if (watcherSignal?.aborted === true) throw error;
+      const detail = `Stage 2 verifier did not start: ${error instanceof Error ? error.message : String(error)}`;
+      commitReviews.finish(review.id, { status: "incomplete", detail, body: finalMessage }, {
+        provider: null,
+        model: null,
+        modelSource: null,
+      });
+      announce();
+    } finally {
+      commitStarting.delete(review.id);
+    }
+  }
+
   async function finishCommitReview(
     review: CommitReview,
     finalMessage: string | null,
     noVerdict: string | null,
     fromSweep = false,
   ): Promise<void> {
+    if (review.stage === "finder") {
+      await finishFinderStage(review, finalMessage, noVerdict);
+      return;
+    }
     const sourceHash = finalMessage === null ? null : hashVerdictBody(finalMessage);
     if (
       !fromSweep &&
@@ -2846,6 +2979,8 @@ export default async function plugin(bb: BbPluginApi) {
           repairAttempted: false,
           repairMinVerdict: null,
           repairRequestedAt: null,
+          stage: "single",
+          finderCandidates: null,
           startedAt: Date.now(),
           finishedAt: Date.now(),
         };
@@ -2855,6 +2990,7 @@ export default async function plugin(bb: BbPluginApi) {
         return carried;
       }
     }
+    const useFinderVerifier = rule.pipeline === "finder-verifier";
     const source = await commitReviewSource(request);
     let prepared: CommitPreparation;
     try {
@@ -2864,6 +3000,7 @@ export default async function plugin(bb: BbPluginApi) {
         prior: prior === null ? null : { head: prior.headSha, base: prior.baseSha },
         maxLines: FOLLOW_UP_MAX_LINES,
         maxFileRatio: FOLLOW_UP_MAX_FILE_RATIO,
+        ...(useFinderVerifier ? { includePrepack: true } : {}),
       }, { hostId: source.hostId, signal: watcherSignal ? AbortSignal.any([watcherSignal, timeout]) : timeout });
     } catch (error) {
       watcherSignal?.throwIfAborted();
@@ -2872,7 +3009,11 @@ export default async function plugin(bb: BbPluginApi) {
     if (prepared.kind === "refused") throw new Error(prepared.detail);
     const follow = prepared.follow;
     const mode: CommitReview["mode"] = follow?.kind === "fix" ? "follow-up" : follow?.kind === "unchanged" ? "carried" : "full";
+    const stage: CommitReviewStage = useFinderVerifier && mode === "full" ? "finder" : "single";
     const patchBase64 = follow?.kind === "fix" ? follow.patchBase64 : mode === "full" ? prepared.patchBase64 : null;
+    const prepackBase64 = useFinderVerifier && mode !== "carried" && prepared.prepackBase64 != null && prepared.prepackBase64.length > 0
+      ? prepared.prepackBase64
+      : null;
     const scopeNote = follow?.kind === "full"
       ? `${follow.reason}: ${follow.detail}`
       : follow?.kind === "fix" && follow.conflictedFiles !== undefined
@@ -2903,6 +3044,8 @@ export default async function plugin(bb: BbPluginApi) {
       repairAttempted: false,
       repairMinVerdict: null,
       repairRequestedAt: null,
+      stage,
+      finderCandidates: null,
       startedAt: Date.now(),
       finishedAt: null,
     };
@@ -2942,23 +3085,38 @@ export default async function plugin(bb: BbPluginApi) {
           clientFile: Buffer.from(patchBase64, "base64"), mimeType: "text/plain",
         }),
       );
+      const prepack = prepackBase64 === null ? undefined : await waitForWork(() =>
+        bb.sdk.projects.attachments.upload({
+          projectId: request.projectId, filename: `slopcop-${review.id}-prepack.md`,
+          clientFile: Buffer.from(prepackBase64, "base64"), mimeType: "text/markdown",
+        }),
+      );
+      const attachments = [patch, prepack].filter((item): item is NonNullable<typeof item> => item !== undefined);
       // Preparation fetched head into this machine's checkout, so BB creates
       // the worktree from that exact commit rather than a branch that can move.
       const environment = await waitForWork(() => pinnedReviewEnvironment(bb.sdk, request, target.headSha));
-      const prompt = buildCommitPrompt(
-        rule,
-        review,
-        prior,
-        patch?.name ?? null,
-        follow?.kind === "fix"
-          ? { conflictedFiles: follow.conflictedFiles, revertedConflictedFiles: follow.revertedConflictedFiles }
-          : {},
-      );
+      const prompt = stage === "finder"
+        ? buildCommitFinderPrompt(rule, review, prior, patch?.name ?? null, prepack?.name ?? null)
+        : buildCommitPrompt(
+            rule,
+            review,
+            prior,
+            patch?.name ?? null,
+            {
+              ...(follow?.kind === "fix"
+                ? { conflictedFiles: follow.conflictedFiles, revertedConflictedFiles: follow.revertedConflictedFiles }
+                : {}),
+              ...(prepack === undefined ? {} : { prepackName: prepack.name }),
+            },
+          );
+      const title = stage === "finder"
+        ? `SlopCop commit finder: ${rule.name} — ${target.headSha.slice(0, 12)} [${review.id}:finder]`
+        : `SlopCop commit${mode === "follow-up" ? " follow-up" : ""}: ${rule.name} — ${target.headSha.slice(0, 12)} [${review.id}]`;
       const thread = await waitForWork(() => bb.sdk.threads.spawn({
         ...spawnExecution(request),
         environment,
-        ...(patch === undefined ? { prompt } : { input: [{ type: "text", text: prompt }, patch] }),
-        title: `SlopCop commit${mode === "follow-up" ? " follow-up" : ""}: ${rule.name} — ${target.headSha.slice(0, 12)} [${review.id}]`,
+        ...(attachments.length === 0 ? { prompt } : { input: [{ type: "text", text: prompt }, ...attachments] }),
+        title,
         visibility: rule.visibility,
         ...(sectionId === undefined ? {} : { sectionId }),
       } as never));
@@ -3020,7 +3178,10 @@ export default async function plugin(bb: BbPluginApi) {
   const COMMIT_READ_ATTEMPTS = 5;
   const commitReadFailures = new Map<string, number>();
 
-  async function findCommitThreads(reviewId: string): Promise<string[]> {
+  async function findCommitThreads(reviewId: string, stage?: CommitReviewStage): Promise<string[]> {
+    const suffixes = stage === undefined
+      ? [`[${reviewId}]`, `[${reviewId}:finder]`, `[${reviewId}:verifier]`]
+      : [stage === "single" ? `[${reviewId}]` : `[${reviewId}:${stage}]`];
     const matches = new Set<string>();
     for (const archived of [false, true]) {
       for (let offset = 0; ; offset += 100) {
@@ -3028,7 +3189,12 @@ export default async function plugin(bb: BbPluginApi) {
           originPluginId: bb.pluginId, includeHidden: true, archived, limit: 100, offset,
         }));
         for (const thread of threads) {
-          if (thread.originPluginId === bb.pluginId && thread.title?.endsWith(`[${reviewId}]`) === true) matches.add(thread.id);
+          if (
+            thread.originPluginId === bb.pluginId &&
+            suffixes.some(suffix => thread.title?.endsWith(suffix) === true)
+          ) {
+            matches.add(thread.id);
+          }
         }
         if (threads.length < 100) break;
       }
@@ -3049,7 +3215,7 @@ export default async function plugin(bb: BbPluginApi) {
         let threadId = review.threadId;
         if (threadId === null) {
           // A start interrupted between spawn and binding its thread.
-          const matches = await findCommitThreads(review.id);
+          const matches = await findCommitThreads(review.id, review.stage ?? "single");
           if (matches.length === 1) {
             threadId = matches[0]!;
             commitReviews.setThread(review.id, threadId);
@@ -3144,6 +3310,7 @@ export default async function plugin(bb: BbPluginApi) {
       baseSha: review.baseSha,
       branch: review.branch,
       mode: review.mode,
+      stage: review.stage ?? "single",
       priorReviewId: review.priorReviewId,
       scopeNote: review.scopeNote,
       status: review.status,
@@ -3450,7 +3617,7 @@ export default async function plugin(bb: BbPluginApi) {
         name: "rules-add",
         summary: "Create a rule",
         usage:
-          "bb slopcop rules add --name <n> --repo <owner/repo> --project <name> [--machine <host id|name>] [--model <m>] [--provider <p>] [--permission <mode>] [--prompt <text>] [--paths <glob,…>] [--base <branch>] [--label <l>] [--skip-label <l>] [--trust write_access|past_contributors|anyone] [--settle-minutes <N>] [--live] [--hidden]",
+          "bb slopcop rules add --name <n> --repo <owner/repo> --project <name> [--machine <host id|name>] [--model <m>] [--provider <p>] [--permission <mode>] [--prompt <text>] [--paths <glob,…>] [--base <branch>] [--label <l>] [--skip-label <l>] [--trust write_access|past_contributors|anyone] [--settle-minutes <N>] [--pipeline single|finder-verifier] [--live] [--hidden]",
       },
       {
         name: "rules-edit",
@@ -3666,6 +3833,7 @@ export default async function plugin(bb: BbPluginApi) {
                 const flags = [
                   rule.enabled ? "enabled" : "disabled",
                   rule.mode,
+                  ...(rule.pipeline !== "single" ? [`pipeline: ${rule.pipeline}`] : []),
                   ...(rule.visibility === "hidden" ? ["hidden threads"] : []),
                   describeTrust(rule.authorTrust),
                   `settle: ${rule.settleMinutes} min`,
@@ -3712,6 +3880,10 @@ export default async function plugin(bb: BbPluginApi) {
           if (has("settle-minutes") && (settleMinutes === undefined || !/^\d+$/.test(settleMinutes))) {
             return fail("--settle-minutes requires a whole number of minutes (0 or more)");
           }
+          const pipelineFlag = flag("pipeline");
+          if (has("pipeline") && (pipelineFlag === undefined || !["single", "finder-verifier"].includes(pipelineFlag))) {
+            return fail("--pipeline must be 'single' or 'finder-verifier'");
+          }
           const parsed = ruleInputSchema.parse({
             name: flag("name") ?? existing?.name,
             repo: flag("repo") ?? existing?.repo,
@@ -3735,6 +3907,7 @@ export default async function plugin(bb: BbPluginApi) {
               : has("visible")
                 ? "visible"
                 : (existing?.visibility ?? "visible"),
+            pipeline: pipelineFlag ?? existing?.pipeline ?? "single",
           });
 
           // Agent configuration from the CLI, so another BB agent can create a

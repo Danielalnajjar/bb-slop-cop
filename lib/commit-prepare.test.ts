@@ -435,6 +435,82 @@ describe("prepareCommitReview against an earlier candidate", () => {
       kind: "ready", follow: { kind: "full", reason: "large_fix" },
     });
   });
+
+  it("builds a deterministic committed pre-pack with imports and callers without touching the working tree", async () => {
+    const { checkout, git, commit } = repos();
+    const base = commit(null, {
+      "src/app.ts": "import { chargeCard } from './billing';\nexport const run = () => chargeCard();\n",
+      "src/billing.ts": "export function chargeCard() { return 1; }\n",
+      "src/old.ts": "export const legacy = true;\n",
+    });
+    git("rm", "-q", "src/old.ts");
+    const head = commit(null, {
+      "src/billing.ts": "import { log } from './logger';\nexport function chargeCard() { log('ok'); return 2; }\n",
+      "src/billing.test.ts": "import { chargeCard } from './billing';\n",
+      "dist/bundle.min.js": "import { ignored } from './nope';\n",
+      "assets/logo.bin": Buffer.from([0, 1, 2, 3, 255]),
+      "src/isolated.ts": "export const lone = 42;\n",
+    });
+    // Dirty the working tree; pre-pack must read strictly from committed `head` and leave working tree untouched.
+    writeFileSync(join(checkout, "src/billing.ts"), "import { dirtyUncommitted } from './dirty';\n");
+
+    const withoutPrepack = await prepareCommitReview(
+      { repo: "Acme/Widgets", sourcePath: checkout, head, base, prior: null, maxLines: 600 },
+      new AbortController().signal,
+    );
+    expect(withoutPrepack).toMatchObject({ kind: "ready" });
+    expect("prepackBase64" in withoutPrepack).toBe(false);
+
+    const first = await prepareCommitReview(
+      { repo: "Acme/Widgets", sourcePath: checkout, head, base, prior: null, maxLines: 600, includePrepack: true },
+      new AbortController().signal,
+    );
+    const second = await prepareCommitReview(
+      { repo: "Acme/Widgets", sourcePath: checkout, head, base, prior: null, maxLines: 600, includePrepack: true },
+      new AbortController().signal,
+    );
+    expect(first.kind).toBe("ready");
+    expect(second.kind).toBe("ready");
+    if (first.kind !== "ready" || second.kind !== "ready") return;
+    expect(typeof first.prepackBase64).toBe("string");
+    expect(first.prepackBase64).toBe(second.prepackBase64);
+
+    const md = Buffer.from(first.prepackBase64!, "base64").toString("utf8");
+    expect(md).toContain("## Changed files");
+    expect(md).toContain("- `src/billing.ts`");
+    expect(md).toContain("- `src/old.ts`");
+    expect(md).toContain("## Imports");
+    expect(md).toContain("import { log } from './logger';");
+    expect(md).not.toContain("dirtyUncommitted");
+    expect(md).not.toContain("dist/bundle.min.js` (");
+    expect(md).not.toContain("import { ignored }");
+    expect(md).toContain("## Direct callers");
+    expect(md).toContain("src/app.ts:1:import { chargeCard } from './billing';");
+    // Working tree remained untouched (still has the dirty edit).
+    expect(git("status", "--porcelain")).toContain("M src/billing.ts");
+  });
+
+  it("caps pre-pack output at 64 KiB of valid UTF-8", async () => {
+    const { checkout, commit } = repos();
+    const base = commit(null, { "README.md": "init\n" });
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 25; i++) {
+      const imports = Array.from({ length: 40 }, (_, j) => `import { fn_${i}_${j}_é } from './very/long/module/path/segment_${i}_${j}_${"x".repeat(80)}';`).join("\n");
+      files[`src/mod_${String(i).padStart(2, "0")}.ts`] = `${imports}\nexport const v${i} = ${i};\n`;
+    }
+    const head = commit(base, files);
+    const res = await prepareCommitReview(
+      { repo: "Acme/Widgets", sourcePath: checkout, head, base, prior: null, maxLines: 600, includePrepack: true },
+      new AbortController().signal,
+    );
+    expect(res.kind).toBe("ready");
+    if (res.kind !== "ready") return;
+    const raw = Buffer.from(res.prepackBase64!, "base64");
+    expect(raw.length).toBeLessThanOrEqual(64 * 1024);
+    const decoded = raw.toString("utf8");
+    expect(decoded.includes("\uFFFD")).toBe(false);
+    expect(decoded).toContain("...(truncated to 64 KiB)");
+  });
 });
 
 describe("unlistablePath", () => {

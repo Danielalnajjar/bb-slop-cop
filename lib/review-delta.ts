@@ -4,6 +4,8 @@ import { z } from "zod";
 export const reviewSha = z.string().regex(/^[a-f0-9]{40}$/);
 /** Largest patch the host returns for attachment; a larger one is read by the reviewer. */
 export const MAX_ATTACHED_PATCH_BYTES = 2 * 1024 * 1024;
+/** Largest deterministic committed pre-pack markdown attached to a review. */
+export const MAX_PREPACK_BYTES = 64 * 1024;
 /**
  * Git options for every comparison command, on the host and in the reviewer's
  * worktree. Pinning merge settings lets either side's user config produce the
@@ -105,6 +107,7 @@ export const commitPrepareContract = defineRpcContract({
       prior: z.object({ head: reviewSha, base: reviewSha }).nullable(),
       maxLines: z.number().int().nonnegative(),
       maxFileRatio: z.number().positive().max(1).optional(),
+      includePrepack: z.boolean().optional(),
     }),
     output: z.discriminatedUnion("kind", [
       z.object({ kind: z.literal("refused"), detail: z.string() }),
@@ -113,6 +116,7 @@ export const commitPrepareContract = defineRpcContract({
         files: z.array(z.string().min(1)).min(1),
         patchBase64: z.base64().nullable(),
         follow: commitFollowSchema.nullable(),
+        prepackBase64: z.base64().nullable().optional(),
       }),
     ]),
   },

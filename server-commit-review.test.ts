@@ -1116,3 +1116,228 @@ describe("commit review sweep", () => {
     }
   });
 });
+
+describe("finder-verifier pipeline", () => {
+  const PREPACK = Buffer.from("# SlopCop Review Pre-pack\n\n## Changed files\n\n- `src/a.ts`\n").toString("base64");
+  const READY_PREPACK = { ...READY, prepackBase64: PREPACK };
+
+  async function enableFinderVerifier(t: Awaited<ReturnType<typeof setup>>) {
+    const edited = await t.harness.behavior.runCli(["rules", "edit", "pr-review", "--pipeline", "finder-verifier"]);
+    expect(edited.exitCode).toBe(0);
+  }
+
+  it("persists and displays --pipeline via rules add|edit and rejects invalid values", async () => {
+    const t = await setup();
+    try {
+      const before = await t.harness.behavior.runCli(["rules"]);
+      expect(before.exitCode).toBe(0);
+      expect(before.stdout).not.toContain("pipeline:");
+
+      const bad = await t.harness.behavior.runCli(["rules", "edit", "pr-review", "--pipeline", "bogus"]);
+      expect(bad.exitCode).toBe(1);
+      expect(bad.stderr).toContain("--pipeline must be 'single' or 'finder-verifier'");
+
+      const edit = await t.harness.behavior.runCli(["rules", "edit", "pr-review", "--pipeline", "finder-verifier"]);
+      expect(edit.exitCode).toBe(0);
+
+      const listed = await t.harness.behavior.runCli(["rules"]);
+      expect(listed.exitCode).toBe(0);
+      expect(listed.stdout).toContain("pipeline: finder-verifier");
+
+      const added = await t.harness.behavior.runCli([
+        "rules", "add", "--name", "fv-rule", "--repo", "acme/widgets", "--pipeline", "finder-verifier", "--json",
+      ]);
+      expect(added.exitCode).toBe(0);
+      expect(JSON.parse(added.stdout ?? "")).toMatchObject({ name: "fv-rule", pipeline: "finder-verifier" });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("skips Stage 2 and finishes pass when Stage 1 finder returns 0 candidates with no open prior findings", async () => {
+    let preparedInput: unknown;
+    const t = await setup({
+      prepare: input => {
+        preparedInput = input;
+        return READY_PREPACK;
+      },
+    });
+    try {
+      await enableFinderVerifier(t);
+      const started = await t.start();
+      expect(started).toMatchObject({ status: "running", mode: "full", stage: "finder", threadId: THREAD });
+      expect(preparedInput).toMatchObject({ includePrepack: true });
+      const spawn0 = t.spawnArgs(0);
+      expect(spawn0.input).toHaveLength(3);
+      expect(spawn0.input![1]).toMatchObject({ name: `slopcop-${started.id}.patch` });
+      expect((spawn0.input as unknown as [{ text: string }, { name: string }, { name: string }])[2]).toMatchObject({
+        name: `slopcop-${started.id}-prepack.md`,
+      });
+
+      await t.idle('{"candidates":[]}');
+
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+      expect(t.harness.inspection.sdk.callsTo("threads.archive")).toEqual([[{ threadId: THREAD }]]);
+      const final = await t.show(started.id);
+      expect(final).toMatchObject({ status: "pass", verdict: "pass", openMustFix: [] });
+      expect(final.body).toContain("SlopCop commit verdict: pass");
+      expect(final.body).toContain("## Must-fix findings\n\nNone.");
+      expect(final.body).toContain("- src/a.ts");
+      expect(final.body).toContain("- src/b.ts");
+      expect(final.body).toContain("<!-- slopcop-pipeline: finder-verifier stage2=skipped candidates=0 -->");
+      expect(String(final.body).endsWith(commitMarker({
+        id: started.id, headSha: HEAD, baseSha: BASE, priorReviewId: null, interdiffTree: null,
+      }, "pass"))).toBe(true);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("transitions to isolated Stage 2 verifier without patch attachment when Stage 1 flags candidates, and supports format repair", async () => {
+    const t = await setup({ prepare: () => READY_PREPACK });
+    try {
+      await enableFinderVerifier(t);
+      const started = await t.start();
+      const finderJson = JSON.stringify({
+        candidates: [{
+          file: "src/a.ts",
+          line: 4,
+          title: "Charge once",
+          mechanism: "Retry calls charge() twice without idempotency key",
+          quote: "charge()",
+        }],
+      });
+      await t.idle(finderJson);
+
+      // Stage 1 archived, Stage 2 spawned isolated without patch attachment.
+      expect(t.harness.inspection.sdk.callsTo("threads.archive")).toEqual([[{ threadId: THREAD }]]);
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(2);
+      const spawn1 = t.spawnArgs(1);
+      expect(spawn1.input).toBeUndefined();
+      expect(spawn1.prompt).toContain("Stage 2 Verifier");
+      expect(spawn1.prompt).toContain("Charge once");
+      expect(spawn1.prompt).toContain("Do NOT re-scan the full diff");
+      expect(spawn1.prompt).not.toContain(`slopcop-${started.id}.patch`);
+
+      const mid = await t.show(started.id);
+      expect(mid).toMatchObject({ status: "running", stage: "verifier", threadId: `${THREAD}_2` });
+
+      // Stage 2 hits format repair once, then succeeds with findings.
+      await t.idle(`${verdict(started.id, "findings")}\nTrailing stray line.`, `${THREAD}_2`);
+      expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+      expect(await t.show(started.id)).toMatchObject({ status: "running", stage: "verifier" });
+
+      await t.idle(verdict(started.id, "findings"), `${THREAD}_2`);
+      expect(await t.show(started.id)).toMatchObject({
+        status: "findings",
+        verdict: "findings",
+        stage: "verifier",
+        openMustFix: [`${started.id}.F1`],
+      });
+      expect(t.harness.inspection.sdk.callsTo("threads.archive")).toEqual([
+        [{ threadId: THREAD }],
+        [{ threadId: `${THREAD}_2` }],
+      ]);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("does not skip Stage 2 on 0 candidates when prior open must-fix findings exist on a full review", async () => {
+    const t = await setup({
+      prepare: input => input.prior === null
+        ? READY_PREPACK
+        : { ...READY_PREPACK, follow: { kind: "full", reason: "large_fix", detail: "too big" } },
+    });
+    try {
+      await enableFinderVerifier(t);
+      const first = await t.start();
+      await t.idle(JSON.stringify({
+        candidates: [{ file: "src/a.ts", line: 4, title: "Charge once", mechanism: "Retry twice", quote: "charge()" }],
+      }));
+      await t.idle(verdict(first.id, "findings"), `${THREAD}_2`);
+      expect(await t.show(first.id)).toMatchObject({ status: "findings", openMustFix: [`${first.id}.F1`] });
+
+      // Second candidate falls back to full review; Stage 1 returns 0 new candidates,
+      // but prior open must-fix forces Stage 2 verifier to settle it.
+      const second = await t.start("feature-x", { head: HEAD_2 });
+      expect(second).toMatchObject({ mode: "full", stage: "finder", priorReviewId: first.id });
+      await t.idle('{"candidates":[]}', `${THREAD}_3`);
+
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(4);
+      const verifierPrompt = t.promptOf(3);
+      expect(verifierPrompt).toContain(`- ${first.id}.F1 — `);
+      await t.idle(
+        verdict(second.id, "pass", FILES, {
+          prior: first.id,
+          head: HEAD_2,
+          fullRange: true,
+          earlier: [`- ${first.id}.F1 — resolved — idempotency key added at \`${HEAD_2}:src/a.ts:4\``],
+        }),
+        `${THREAD}_4`,
+      );
+      expect(await t.show(second.id)).toMatchObject({ status: "pass", verdict: "pass", openMustFix: [] });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("fails closed as incomplete when Stage 1 finder outputs malformed JSON", async () => {
+    const t = await setup({ prepare: () => READY_PREPACK });
+    try {
+      await enableFinderVerifier(t);
+      const started = await t.start();
+      await t.idle("Looks good to me, no issues found!");
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+      expect(await t.show(started.id)).toMatchObject({
+        status: "incomplete",
+        verdict: null,
+        detail: expect.stringContaining("unreadable finder output"),
+      });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("runs follow-up reviews as single-stage with pre-pack attached under finder-verifier", async () => {
+    const fixPatch = Buffer.from("fix diff").toString("base64");
+    const t = await setup({
+      prepare: input => input.prior === null
+        ? READY_PREPACK
+        : {
+            ...READY_PREPACK,
+            follow: { kind: "fix", tree: TREE, files: ["src/a.ts"], lines: 10, patchBase64: fixPatch },
+          },
+    });
+    try {
+      await enableFinderVerifier(t);
+      const first = await t.start();
+      await t.idle(JSON.stringify({
+        candidates: [{ file: "src/a.ts", line: 4, title: "Charge once", mechanism: "Retry twice", quote: "charge()" }],
+      }));
+      await t.idle(verdict(first.id, "findings"), `${THREAD}_2`);
+
+      const follow = await t.start("feature-x", { head: HEAD_2 });
+      expect(follow).toMatchObject({ mode: "follow-up", stage: "single", priorReviewId: first.id });
+      const spawn2 = t.spawnArgs(2);
+      expect(spawn2.input).toHaveLength(3);
+      expect(spawn2.input![1]).toMatchObject({ name: `slopcop-${follow.id}.patch` });
+      expect((spawn2.input as unknown as [{ text: string }, { name: string }, { name: string }])[2]).toMatchObject({
+        name: `slopcop-${follow.id}-prepack.md`,
+      });
+      expect(t.promptOf(2)).toContain(`slopcop-${follow.id}-prepack.md`);
+
+      await t.idle(
+        verdict(follow.id, "pass", ["src/a.ts"], {
+          prior: first.id,
+          head: HEAD_2,
+          earlier: [`- ${first.id}.F1 — resolved — fixed at \`${HEAD_2}:src/a.ts:4\``],
+        }),
+        `${THREAD}_3`,
+      );
+      expect(await t.show(follow.id)).toMatchObject({ status: "pass", verdict: "pass", stage: "single", openMustFix: [] });
+    } finally {
+      await t.stop();
+    }
+  });
+});

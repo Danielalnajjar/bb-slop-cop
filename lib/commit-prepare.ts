@@ -3,12 +3,14 @@
 // reviewer's: head and base are fetched and checked here, the changed paths are
 // read losslessly, and the patch the reviewer receives is produced here.
 import { execFile } from "node:child_process";
+import { posix as posixPath } from "node:path";
 import {
   COMMIT_DIFF_OPTIONS,
   type CommitFollow,
   type CommitPreparation,
   githubRepoOf,
   MAX_ATTACHED_PATCH_BYTES,
+  MAX_PREPACK_BYTES,
   REVIEW_GIT_OPTIONS,
   reviewSha,
 } from "./review-delta";
@@ -16,6 +18,16 @@ import {
 const GIT_TIMEOUT_MS = 45_000;
 const MAX_LIST_BYTES = 16 * 1024 * 1024;
 const TEST_PATH = /(?:^|\/)(?:test|tests|__tests__|e2e)\/|\.(?:test|spec)\.[^/]+$/;
+const GENERATED_PATH =
+  /(?:^|\/)(?:dist|build|\.next|generated|_generated|vendor|node_modules)\/|(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|poetry\.lock|go\.sum)$|\.(?:min\.js|min\.css|map|d\.ts|snap|generated\.[^/]+)$/i;
+const CODE_EXTENSION =
+  /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|py|go|rs|swift|java|kt|rb|php|c|cc|cpp|h|hpp|cs|sh|bash|zsh|sql)$/i;
+const PREPACK_MAX_CODE_FILES = 20;
+const PREPACK_MAX_FILE_BYTES = 512 * 1024;
+const PREPACK_MAX_GREP_BYTES = 256 * 1024;
+const PREPACK_MAX_IMPORTS_PER_FILE = 40;
+const PREPACK_MAX_CALLERS_PER_FILE = 10;
+const PREPACK_MAX_LINE_CHARS = 200;
 const LEGACY_FOLLOW_UP_MAX_LINES = 200;
 const DEFAULT_FOLLOW_UP_MAX_FILE_RATIO = 0.4;
 const PATHSPEC_CHUNK_SIZE = 200;
@@ -28,6 +40,7 @@ export interface CommitPrepareInput {
   prior: { head: string; base: string } | null;
   maxLines: number;
   maxFileRatio?: number;
+  includePrepack?: boolean;
 }
 
 class GitExit extends Error {
@@ -43,6 +56,56 @@ class GitExit extends Error {
 export function unlistablePath(path: string): boolean {
   // U+FFFD marks a name that is not valid UTF-8.
   return /[\x00-\x1f\x7f"\\`\uFFFD]/.test(path) || path !== path.trim();
+}
+
+function isPrepackCodeFile(path: string): boolean {
+  return !TEST_PATH.test(path) && !GENERATED_PATH.test(path) && CODE_EXTENSION.test(path);
+}
+
+function extractImportLines(source: string): string[] {
+  const out: string[] = [];
+  let inGoImportBlock = false;
+  for (const raw of source.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (trimmed === "") continue;
+    if (inGoImportBlock) {
+      if (trimmed.startsWith(")")) {
+        inGoImportBlock = false;
+      } else if (!trimmed.startsWith("//")) {
+        out.push(trimmed.slice(0, PREPACK_MAX_LINE_CHARS));
+      }
+      if (out.length >= PREPACK_MAX_IMPORTS_PER_FILE) break;
+      continue;
+    }
+    if (/^import\s*\($/.test(trimmed)) {
+      inGoImportBlock = true;
+      continue;
+    }
+    if (
+      /^(?:import\b|export\s+(?:type\s+)?(?:\*|\{)[^;\n]*\bfrom\b|from\s+\S+\s+import\b|use\s+\S+|mod\s+\S+|#include\s+[<"]|require(?:_relative)?\s*[\s(])/.test(trimmed) ||
+      /\brequire\(\s*['"][^'"]+['"]\s*\)/.test(trimmed)
+    ) {
+      out.push(trimmed.slice(0, PREPACK_MAX_LINE_CHARS));
+      if (out.length >= PREPACK_MAX_IMPORTS_PER_FILE) break;
+    }
+  }
+  return out;
+}
+
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const suffix = "\n\n...(truncated to 64 KiB)\n";
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  const budget = Math.max(0, maxBytes - suffixBytes);
+  let bytes = 0;
+  let end = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (bytes + chBytes > budget) break;
+    bytes += chBytes;
+    end += ch.length;
+  }
+  return text.slice(0, end) + suffix;
 }
 
 export async function prepareCommitReview(
@@ -181,10 +244,96 @@ export async function prepareCommitReview(
       return refused(`${unlisted.length} changed path(s) contain characters a reviewer cannot list verbatim`);
     }
     const follow = input.prior === null ? null : await compareWithPrior(input.prior);
-    return { kind: "ready", files, patchBase64: await patch(base, head), follow };
+    const patchBase64 = await patch(base, head);
+    if (input.includePrepack !== true) {
+      return { kind: "ready", files, patchBase64, follow };
+    }
+    const prepackFiles = follow?.kind === "fix" ? follow.files : files;
+    const prepackBase64 = follow?.kind === "unchanged" ? null : await buildPrepack(prepackFiles);
+    return { kind: "ready", files, patchBase64, follow, prepackBase64 };
   } catch (error) {
     signal.throwIfAborted();
     return refused(error instanceof Error ? error.message : String(error));
+  }
+
+  /**
+   * Builds a deterministic Markdown pre-pack strictly from committed objects at `head`:
+   * changed files, imports for up to 20 non-test/non-generated code files, and bounded
+   * direct callers via `git grep`. Never mutates or reads the working tree.
+   */
+  async function buildPrepack(targetFiles: string[]): Promise<string> {
+    const codeFiles = targetFiles.filter(isPrepackCodeFile).slice(0, PREPACK_MAX_CODE_FILES);
+    const lines: string[] = [
+      "# SlopCop Review Pre-pack",
+      "",
+      `- Head: \`${head}\``,
+      `- Base: \`${base}\``,
+      `- Changed files: ${targetFiles.length}`,
+      "",
+      "## Changed files",
+      "",
+      ...targetFiles.map(file => `- \`${file}\``),
+    ];
+
+    const importSections: string[] = [];
+    for (const file of codeFiles) {
+      signal.throwIfAborted();
+      let buf: Buffer;
+      try {
+        ({ stdout: buf } = await runRaw(["show", `${head}:${file}`], { maxBuffer: PREPACK_MAX_FILE_BYTES }));
+      } catch (error) {
+        signal.throwIfAborted();
+        void error;
+        continue;
+      }
+      if (buf.length === 0 || buf.includes(0)) continue;
+      const imports = extractImportLines(buf.toString("utf8"));
+      if (imports.length === 0) continue;
+      importSections.push(`### \`${file}\``, "", ...imports.map(entry => `- \`${entry}\``), "");
+    }
+    if (importSections.length > 0) {
+      lines.push("", "## Imports", "", ...importSections);
+    }
+
+    const callerSections: string[] = [];
+    const selfPrefix = `${head}:`;
+    for (const file of codeFiles) {
+      signal.throwIfAborted();
+      const baseName = posixPath.basename(file);
+      const ext = posixPath.extname(baseName);
+      const stem = ext.length > 0 ? baseName.slice(0, -ext.length) : baseName;
+      const query = stem.length >= 2 && stem !== "index" ? stem : baseName;
+      if (query.length === 0) continue;
+      let stdout = "";
+      try {
+        const res = await runRaw(
+          ["grep", "-n", "-F", "--max-count=3", "-e", query, head, "--"],
+          { allowExit1: true, maxBuffer: PREPACK_MAX_GREP_BYTES },
+        );
+        if (res.exit1) continue;
+        stdout = res.stdout.toString("utf8");
+      } catch (error) {
+        signal.throwIfAborted();
+        void error;
+        continue;
+      }
+      const matches: string[] = [];
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        if (rawLine === "") continue;
+        const stripped = rawLine.startsWith(selfPrefix) ? rawLine.slice(selfPrefix.length) : rawLine;
+        if (stripped.startsWith(`${file}:`)) continue;
+        matches.push(stripped.slice(0, PREPACK_MAX_LINE_CHARS));
+        if (matches.length >= PREPACK_MAX_CALLERS_PER_FILE) break;
+      }
+      if (matches.length === 0) continue;
+      callerSections.push(`### \`${file}\` (query: \`${query}\`)`, "", ...matches.map(entry => `- \`${entry}\``), "");
+    }
+    if (callerSections.length > 0) {
+      lines.push("", "## Direct callers", "", ...callerSections);
+    }
+
+    const markdown = truncateUtf8Bytes(`${lines.join("\n").trimEnd()}\n`, MAX_PREPACK_BYTES);
+    return Buffer.from(markdown, "utf8").toString("base64");
   }
 
   /** The earlier candidate's change replayed onto this base; the new head's difference from it is the fix. */
