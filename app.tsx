@@ -45,6 +45,7 @@ interface RuleView {
   dedupe: string;
   settleMinutes: number;
   visibility: string;
+  pipeline?: string;
   dangerous: boolean;
 }
 
@@ -459,6 +460,7 @@ function RuleEditor({
           dedupe: (rule?.dedupe ?? "once_per_pr") as "once_per_pr",
           settleMinutes: rule?.settleMinutes ?? 0,
           visibility: visibility as "visible" | "hidden",
+          pipeline: (rule?.pipeline === "finder-verifier" ? "finder-verifier" : "single") as "single" | "finder-verifier",
         },
       });
       toast.success(

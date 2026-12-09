@@ -106,6 +106,9 @@ export const dedupeSchema = z.enum(["once_per_pr", "once_per_head_sha"]);
 export const settleMinutesSchema = z.number().int().nonnegative();
 export type Dedupe = z.infer<typeof dedupeSchema>;
 
+export const rulePipelineSchema = z.enum(["single", "finder-verifier"]);
+export type RulePipeline = z.infer<typeof rulePipelineSchema>;
+
 export const ruleSchema = z.object({
   id: z.string(),
   name: z.string().min(1),
@@ -120,6 +123,7 @@ export const ruleSchema = z.object({
   dedupe: dedupeSchema,
   settleMinutes: settleMinutesSchema,
   visibility: visibilitySchema,
+  pipeline: rulePipelineSchema.default("single"),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });
