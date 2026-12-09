@@ -120,6 +120,7 @@ export interface CommitReview {
   repairSourceHash?: string | null;
   stage?: CommitReviewStage;
   finderCandidates?: FinderCandidate[] | null;
+  stageStartedAt?: number | null;
   startedAt: number;
   finishedAt: number | null;
 }
@@ -172,6 +173,7 @@ function rowToReview(row: Row): CommitReview {
     repairSourceHash: row.repair_source_hash == null ? null : String(row.repair_source_hash),
     stage,
     finderCandidates,
+    stageStartedAt: row.stage_started_at == null ? null : Number(row.stage_started_at),
     startedAt: Number(row.started_at),
     finishedAt: row.finished_at === null ? null : Number(row.finished_at),
   };
@@ -199,8 +201,8 @@ export function createCommitReviewStore(db: Database) {
         `INSERT INTO commit_reviews (id, rule_id, rule_name, repo, change_key, policy, patch_id, head_sha, base_sha, branch,
            mode, prior_review_id, interdiff_tree, scope_note, files, diff_delivery, status, verdict, findings, body,
            detail, thread_id, provider, model, model_source, repair_attempted, repair_min_verdict, repair_requested_at, repair_source_hash,
-           stage, finder_candidates, started_at, finished_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           stage, finder_candidates, stage_started_at, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         review.id, review.ruleId, review.ruleName, review.repo, review.changeKey, review.policy, review.patchId, review.headSha,
         review.baseSha, review.branch, review.mode, review.priorReviewId, review.interdiffTree,
@@ -210,6 +212,7 @@ export function createCommitReviewStore(db: Database) {
         review.repairMinVerdict ?? null, review.repairRequestedAt ?? null, review.repairSourceHash ?? null,
         review.stage ?? "single",
         review.finderCandidates == null ? null : JSON.stringify(review.finderCandidates),
+        review.stageStartedAt ?? null,
         review.startedAt, review.finishedAt,
       );
     },
@@ -217,13 +220,13 @@ export function createCommitReviewStore(db: Database) {
       db.prepare(`UPDATE commit_reviews SET thread_id = ? WHERE id = ?`).run(threadId, id);
     },
     /** Atomically advances a running Stage 1 finder review to Stage 2 verifier and updates its thread binding. */
-    advanceToVerifier(id: string, candidates: FinderCandidate[], threadId: string | null = null): boolean {
+    advanceToVerifier(id: string, candidates: FinderCandidate[], threadId: string | null = null, stageStartedAt = Date.now()): boolean {
       const result = db.prepare(
         `UPDATE commit_reviews
-         SET stage = 'verifier', finder_candidates = ?, thread_id = ?,
+         SET stage = 'verifier', finder_candidates = ?, thread_id = ?, stage_started_at = ?,
              repair_attempted = 0, repair_min_verdict = NULL, repair_requested_at = NULL, repair_source_hash = NULL
          WHERE id = ? AND status = 'running' AND stage = 'finder'`,
-      ).run(JSON.stringify(candidates), threadId, id) as { changes: number };
+      ).run(JSON.stringify(candidates), threadId, stageStartedAt, id) as { changes: number };
       return result.changes > 0;
     },
     /** Atomically claims the one allowed format-repair turn while the review is still running. */
@@ -671,8 +674,7 @@ to another checkout.
 Scan all ${review.files.length} changed paths against the rule below and identify
 candidate must-fix defects. A separate isolated Stage 2 Verifier will independently
 verify any candidates you flag; if there are none, Stage 2 will be skipped.
-The rule's posting instructions and shadow or live mode do not apply; the JSON
-result contract below replaces them.
+The rule's posting instructions, shadow/live mode, and markdown verdict format do not apply to Stage 1; output ONLY the JSON result contract below.
 
 ${rule.prompt.trim()}
 
@@ -697,6 +699,19 @@ If there are no candidate must-fix defects, output exactly:
 export type FinderParseResult =
   | { ok: true; candidates: FinderCandidate[] }
   | { ok: false; detail: string };
+
+/** One short follow-up turn when Stage 1 Finder output failed JSON validation. */
+export function buildFinderFormatRepairPrompt(reason: string): string {
+  return `Your previous Stage 1 Finder message could not be parsed by SlopCop (format repair retry 1 of 1): ${reason}
+
+Do not re-run the review or inspect files again. Respond with ONLY a single raw JSON object and nothing else (no prose, no markdown verdict headers):
+
+{"candidates":[{"file":"<repo-relative path>","line":<integer or null>,"title":"<concise title>","mechanism":"<concrete failure mechanism>","quote":"<short verbatim snippet>"}]}
+
+If there are no candidate must-fix defects, output exactly:
+
+{"candidates":[]}`;
+}
 
 /**
  * Parses Stage 1 Finder JSON output. Fails closed on empty, input-check failure,

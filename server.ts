@@ -21,6 +21,7 @@ import {
   buildCommitFinderPrompt,
   buildCommitPrompt,
   buildCommitVerifierPrompt,
+  buildFinderFormatRepairPrompt,
   buildFormatRepairPrompt,
   buildZeroCandidatePassBody,
   COMMIT_REVIEW_MAX_WAIT_SECONDS,
@@ -2677,7 +2678,20 @@ export default async function plugin(bb: BbPluginApi) {
     review: CommitReview,
     finalMessage: string | null,
     noVerdict: string | null,
+    fromSweep = false,
   ): Promise<void> {
+    const sourceHash = finalMessage === null ? null : hashVerdictBody(finalMessage);
+    if (
+      !fromSweep &&
+      noVerdict === null &&
+      review.repairAttempted &&
+      review.repairSourceHash !== null &&
+      sourceHash === review.repairSourceHash
+    ) {
+      bb.log.info(`commit review ${review.id}: ignoring duplicate pre-repair Stage 1 idle event`);
+      return;
+    }
+
     const finishAndClean = async (outcome: CommitReviewOutcome): Promise<void> => {
       let reviewer: CommitReviewer = { provider: null, model: null, modelSource: null };
       try {
@@ -2708,6 +2722,41 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const parsed = parseFinderCandidates(finalMessage);
     if (!parsed.ok) {
+      if (
+        incompleteReviewReason(finalMessage ?? "") === null &&
+        !fromSweep &&
+        !review.repairAttempted &&
+        review.threadId !== null &&
+        commitReviews.claimRepair(review.id, null, sourceHash, Date.now())
+      ) {
+        try {
+          const repairPrompt = buildFinderFormatRepairPrompt(parsed.detail);
+          await waitForWork(() => bb.sdk.threads.send({
+            threadId: review.threadId!,
+            mode: "queue-if-active",
+            input: [{ type: "text", text: repairPrompt, mentions: [] }],
+          } as never));
+          commitReadFailures.delete(review.id);
+          bb.log.info(
+            `commit review ${review.id} (${review.ruleName} ${review.repo}@${review.headSha.slice(0, 12)}): requested Stage 1 finder format repair (${parsed.detail})`,
+          );
+          const current = commitReviews.get(review.id);
+          if (current !== null && current.status !== "running") {
+            await cleanUpCommitThread(review.threadId, true);
+          }
+          return;
+        } catch (error) {
+          watcherSignal?.throwIfAborted();
+          const reason = error instanceof Error ? error.message : String(error);
+          bb.log.warn(`commit review ${review.id} Stage 1 format repair send failed: ${reason}`);
+          await finishAndClean({
+            status: "incomplete",
+            detail: `${parsed.detail} (format repair send failed: ${reason})`,
+            body: finalMessage,
+          });
+          return;
+        }
+      }
       await finishAndClean({ status: "incomplete", detail: parsed.detail, body: finalMessage });
       return;
     }
@@ -2724,16 +2773,20 @@ export default async function plugin(bb: BbPluginApi) {
     }
 
     const rule = store.getRule(review.ruleId);
-    if (rule === null || rule.request === null) {
+    if (rule === null || rule.request === null || !rule.enabled || commitPolicy(rule) !== review.policy) {
       await finishAndClean({
         status: "incomplete",
-        detail: "rule or agent configuration is no longer available for Stage 2 verification",
+        detail: rule === null || rule.request === null
+          ? "rule or agent configuration is no longer available for Stage 2 verification"
+          : !rule.enabled
+            ? "rule was disabled before Stage 2 verification"
+            : "rule policy changed before Stage 2 verification",
         body: finalMessage,
       });
       return;
     }
 
-    if (!commitReviews.advanceToVerifier(review.id, parsed.candidates, null)) {
+    if (!commitReviews.advanceToVerifier(review.id, parsed.candidates, null, Date.now())) {
       return;
     }
     commitStarting.add(review.id);
@@ -2801,7 +2854,7 @@ export default async function plugin(bb: BbPluginApi) {
     fromSweep = false,
   ): Promise<void> {
     if (review.stage === "finder") {
-      await finishFinderStage(review, finalMessage, noVerdict);
+      await finishFinderStage(review, finalMessage, noVerdict, fromSweep);
       return;
     }
     const sourceHash = finalMessage === null ? null : hashVerdictBody(finalMessage);
@@ -3225,7 +3278,10 @@ export default async function plugin(bb: BbPluginApi) {
               continue;
             }
           } else {
-            if (matches.length > 1 || Date.now() - review.startedAt > COMMIT_UNSTARTED_GRACE_MS) {
+            const unstartedBase = review.stage === "verifier"
+              ? (review.stageStartedAt ?? review.startedAt)
+              : review.startedAt;
+            if (matches.length > 1 || Date.now() - unstartedBase > COMMIT_UNSTARTED_GRACE_MS) {
               await finishCommitReview(review, null, matches.length > 1
                 ? "more than one thread claims this review"
                 : "the review thread never started");

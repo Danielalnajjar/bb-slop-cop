@@ -4,6 +4,7 @@ import {
   buildCommitFinderPrompt,
   buildCommitPrompt,
   buildCommitVerifierPrompt,
+  buildFinderFormatRepairPrompt,
   buildFormatRepairPrompt,
   buildZeroCandidatePassBody,
   commitMarker,
@@ -442,6 +443,8 @@ describe("commitReviewStore extensions", () => {
     for (const sql of MIGRATIONS) db.exec(sql);
     const store = createCommitReviewStore(db as never);
     const policy = commitPolicy({ prompt: "p", request: null, pipeline: "finder-verifier" });
+    const startedAt = 1_700_000_000_000;
+    const stageStartedAt = 1_700_000_200_000;
     store.insert({
       id: "commit_fv", ruleId: "rule_1", ruleName: "pr-review", repo: "acme/widgets",
       changeKey: "branch-fv", policy, patchId: null, headSha: HEAD, baseSha: BASE, branch: "branch-fv",
@@ -449,13 +452,13 @@ describe("commitReviewStore extensions", () => {
       diffDelivery: "attached", status: "running", verdict: null, findings: [], body: null, detail: null,
       threadId: "thr_finder", provider: "codex", model: "gpt-test", modelSource: "requested",
       repairAttempted: false, repairMinVerdict: null, repairRequestedAt: null,
-      stage: "finder", finderCandidates: null, startedAt: Date.now(), finishedAt: null,
+      stage: "finder", finderCandidates: null, stageStartedAt: null, startedAt, finishedAt: null,
     });
-    expect(store.get("commit_fv")).toMatchObject({ stage: "finder", finderCandidates: null, threadId: "thr_finder" });
+    expect(store.get("commit_fv")).toMatchObject({ stage: "finder", finderCandidates: null, threadId: "thr_finder", stageStartedAt: null });
     const candidates = [{ file: "src/a.ts", line: 10, title: "Double charge", mechanism: "Retry loops without idempotency", quote: "charge()" }];
-    expect(store.advanceToVerifier("commit_fv", candidates, null)).toBe(true);
-    expect(store.advanceToVerifier("commit_fv", candidates, null)).toBe(false);
-    expect(store.get("commit_fv")).toMatchObject({ stage: "verifier", finderCandidates: candidates, threadId: null });
+    expect(store.advanceToVerifier("commit_fv", candidates, null, stageStartedAt)).toBe(true);
+    expect(store.advanceToVerifier("commit_fv", candidates, null, stageStartedAt + 1)).toBe(false);
+    expect(store.get("commit_fv")).toMatchObject({ stage: "verifier", finderCandidates: candidates, threadId: null, startedAt, stageStartedAt });
   });
 });
 
@@ -487,7 +490,12 @@ describe("finder-verifier helpers", () => {
     expect(finderPrompt).toContain("Stage 1 Finder");
     expect(finderPrompt).toContain("slopcop-commit_1.patch");
     expect(finderPrompt).toContain("slopcop-commit_1-prepack.md");
+    expect(finderPrompt).toContain("The rule's posting instructions, shadow/live mode, and markdown verdict format do not apply to Stage 1; output ONLY the JSON result contract below.");
     expect(finderPrompt).toContain('{"candidates":[]}');
+
+    const finderRepair = buildFinderFormatRepairPrompt("unreadable finder output: invalid JSON");
+    expect(finderRepair).toContain("ONLY a single raw JSON object");
+    expect(finderRepair).toContain('{"candidates":[]}');
 
     const verifierPrompt = buildCommitVerifierPrompt(rule, review, null, [
       { file: "src/a.ts", line: 4, title: "Double charge", mechanism: "Retry lacks key", quote: "charge()" },

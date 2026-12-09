@@ -1282,20 +1282,133 @@ describe("finder-verifier pipeline", () => {
     }
   });
 
-  it("fails closed as incomplete when Stage 1 finder outputs malformed JSON", async () => {
+  it("recovers prose-wrapped Stage 1 finder output via 1-shot format repair, ignores duplicate replay, and fails closed if repair still fails", async () => {
     const t = await setup({ prepare: () => READY_PREPACK });
     try {
       await enableFinderVerifier(t);
-      const started = await t.start();
-      await t.idle("Looks good to me, no issues found!");
+      const first = await t.start();
+      const proseWrapped = 'Here are my findings:\n{"candidates":[]}';
+      await t.idle(proseWrapped);
+      // Pending format repair: still running, 1 send, Stage 1 thread not archived yet.
+      expect(await t.show(first.id)).toMatchObject({ status: "running", stage: "finder" });
+      expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+      expect(t.harness.inspection.sdk.callsTo("threads.archive")).toHaveLength(0);
+      // Duplicate pre-repair idle replay with identical hash is ignored.
+      await t.idle(proseWrapped);
+      expect(await t.show(first.id)).toMatchObject({ status: "running", stage: "finder" });
+      expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+      // Turn 2 returns valid raw JSON -> recovers and skips Stage 2 cleanly.
+      await t.idle('{"candidates":[]}');
+      expect(await t.show(first.id)).toMatchObject({ status: "pass", verdict: "pass" });
       expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
-      expect(await t.show(started.id)).toMatchObject({
+
+      // Second review: Turn 1 invalid -> repair sent -> Turn 2 still invalid -> fails closed as incomplete.
+      const second = await t.start("feature-bad", { head: HEAD_2 });
+      await t.idle("Looks good to me, no issues found!", second.threadId!);
+      expect(await t.show(second.id)).toMatchObject({ status: "running", stage: "finder" });
+      expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(2);
+      await t.idle("Still prose, not JSON!", second.threadId!);
+      expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(2);
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(2);
+      expect(await t.show(second.id)).toMatchObject({
         status: "incomplete",
         verdict: null,
         detail: expect.stringContaining("unreadable finder output"),
       });
     } finally {
       await t.stop();
+    }
+  });
+
+  it("finishes incomplete without spawning Stage 2 when the rule policy changes or rule is disabled mid-Stage-1", async () => {
+    const t = await setup({ prepare: () => READY_PREPACK });
+    try {
+      await enableFinderVerifier(t);
+      const first = await t.start();
+      // Edit rule prompt mid-Stage-1 (changes commitPolicy).
+      const edited = await t.harness.behavior.runCli(["rules", "edit", "pr-review", "--prompt", "Different prompt."]);
+      expect(edited.exitCode).toBe(0);
+      await t.idle(JSON.stringify({
+        candidates: [{ file: "src/a.ts", line: 4, title: "Charge once", mechanism: "Retry twice", quote: "charge()" }],
+      }));
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+      expect(await t.show(first.id)).toMatchObject({
+        status: "incomplete",
+        verdict: null,
+        detail: "rule policy changed before Stage 2 verification",
+      });
+
+      // Disable rule mid-Stage-1.
+      const second = await t.start("feature-disabled", { head: HEAD_2 });
+      const disabled = await t.harness.behavior.runCli(["rules", "disable", "pr-review"]);
+      expect(disabled.exitCode).toBe(0);
+      await t.idle(JSON.stringify({
+        candidates: [{ file: "src/a.ts", line: 4, title: "Charge once", mechanism: "Retry twice", quote: "charge()" }],
+      }), second.threadId!);
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(2);
+      expect(await t.show(second.id)).toMatchObject({
+        status: "incomplete",
+        verdict: null,
+        detail: "rule was disabled before Stage 2 verification",
+      });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("uses stageStartedAt for Stage 2 unstarted-grace so sweeps do not prematurely fail verifier rows", async () => {
+    vi.useFakeTimers();
+    const host = createFakePluginHost({ settings: { pollSeconds: 15 } });
+    const { harness } = host;
+    harness.inspection.sdk.stub("threads.queue.list", () => []);
+    harness.inspection.sdk.stub("threads.archive", () => ({ ok: true }));
+    harness.inspection.sdk.stub("threads.list", () => []);
+    await plugin(host.bb);
+    const store = createCommitReviewStore(host.bb.storage.database() as never);
+    const now = Date.now();
+    store.insert({
+      id: "commit_v2_grace",
+      ruleId: "rule_1",
+      ruleName: "pr-review",
+      repo: "acme/widgets",
+      changeKey: "feature-x",
+      policy: "policy",
+      patchId: null,
+      headSha: HEAD,
+      baseSha: BASE,
+      branch: BRANCH,
+      mode: "full",
+      priorReviewId: null,
+      interdiffTree: null,
+      scopeNote: null,
+      files: FILES,
+      diffDelivery: "attached",
+      status: "running",
+      verdict: null,
+      findings: [],
+      body: null,
+      detail: null,
+      threadId: null,
+      provider: "codex",
+      model: "gpt-test",
+      modelSource: "requested",
+      repairAttempted: false,
+      repairMinVerdict: null,
+      repairRequestedAt: null,
+      stage: "verifier",
+      finderCandidates: [{ file: "src/a.ts", line: 4, title: "Charge once", mechanism: "Retry twice", quote: "charge()" }],
+      startedAt: now - 300_000,
+      stageStartedAt: now,
+      finishedAt: null,
+    });
+    const service = harness.behavior.runService("watcher");
+    try {
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(store.get("commit_v2_grace")).toMatchObject({ status: "running", stage: "verifier", threadId: null });
+    } finally {
+      service.controller.abort();
+      await service.done;
+      await harness.lifecycle.dispose();
     }
   });
 

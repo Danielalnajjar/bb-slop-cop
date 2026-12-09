@@ -439,16 +439,18 @@ describe("prepareCommitReview against an earlier candidate", () => {
   it("builds a deterministic committed pre-pack with imports and callers without touching the working tree", async () => {
     const { checkout, git, commit } = repos();
     const base = commit(null, {
-      "src/app.ts": "import { chargeCard } from './billing';\nexport const run = () => chargeCard();\n",
+      "src/app.ts": "import { chargeCard } from './billing';\nimport { ab } from './ab';\nimport { idx } from './index';\nexport const run = () => [chargeCard(), ab, idx];\n",
       "src/billing.ts": "export function chargeCard() { return 1; }\n",
       "src/old.ts": "export const legacy = true;\n",
     });
     git("rm", "-q", "src/old.ts");
     const head = commit(null, {
       "src/billing.ts": "import { log } from './logger';\nexport function chargeCard() { log('ok'); return 2; }\n",
+      "src/ab.ts": "export const ab = 1;\n",
+      "src/index.ts": "export const idx = 2;\n",
       "src/billing.test.ts": "import { chargeCard } from './billing';\n",
       "dist/bundle.min.js": "import { ignored } from './nope';\n",
-      "assets/logo.bin": Buffer.from([0, 1, 2, 3, 255]),
+      "assets/logo.bin": Buffer.concat([Buffer.from("billing"), Buffer.from([0, 1, 2, 3, 255])]),
       "src/isolated.ts": "export const lone = 42;\n",
     });
     // Dirty the working tree; pre-pack must read strictly from committed `head` and leave working tree untouched.
@@ -486,6 +488,10 @@ describe("prepareCommitReview against an earlier candidate", () => {
     expect(md).not.toContain("import { ignored }");
     expect(md).toContain("## Direct callers");
     expect(md).toContain("src/app.ts:1:import { chargeCard } from './billing';");
+    // Short (<4 char) stems, index.ts, and binary files are excluded from caller grep.
+    expect(md).not.toContain("### `src/ab.ts` (query:");
+    expect(md).not.toContain("### `src/index.ts` (query:");
+    expect(md).not.toContain("assets/logo.bin:");
     // Working tree remained untouched (still has the dirty edit).
     expect(git("status", "--porcelain")).toContain("M src/billing.ts");
   });

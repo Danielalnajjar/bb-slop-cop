@@ -28,6 +28,7 @@ const PREPACK_MAX_GREP_BYTES = 256 * 1024;
 const PREPACK_MAX_IMPORTS_PER_FILE = 40;
 const PREPACK_MAX_CALLERS_PER_FILE = 10;
 const PREPACK_MAX_LINE_CHARS = 200;
+const PREPACK_TIME_BUDGET_MS = 20_000;
 const LEGACY_FOLLOW_UP_MAX_LINES = 200;
 const DEFAULT_FOLLOW_UP_MAX_FILE_RATIO = 0.4;
 const PATHSPEC_CHUNK_SIZE = 200;
@@ -262,6 +263,7 @@ export async function prepareCommitReview(
    * direct callers via `git grep`. Never mutates or reads the working tree.
    */
   async function buildPrepack(targetFiles: string[]): Promise<string> {
+    const deadline = Date.now() + PREPACK_TIME_BUDGET_MS;
     const codeFiles = targetFiles.filter(isPrepackCodeFile).slice(0, PREPACK_MAX_CODE_FILES);
     const lines: string[] = [
       "# SlopCop Review Pre-pack",
@@ -278,6 +280,7 @@ export async function prepareCommitReview(
     const importSections: string[] = [];
     for (const file of codeFiles) {
       signal.throwIfAborted();
+      if (Date.now() >= deadline) break;
       let buf: Buffer;
       try {
         ({ stdout: buf } = await runRaw(["show", `${head}:${file}`], { maxBuffer: PREPACK_MAX_FILE_BYTES }));
@@ -299,15 +302,15 @@ export async function prepareCommitReview(
     const selfPrefix = `${head}:`;
     for (const file of codeFiles) {
       signal.throwIfAborted();
+      if (Date.now() >= deadline) break;
       const baseName = posixPath.basename(file);
       const ext = posixPath.extname(baseName);
       const stem = ext.length > 0 ? baseName.slice(0, -ext.length) : baseName;
-      const query = stem.length >= 2 && stem !== "index" ? stem : baseName;
-      if (query.length === 0) continue;
+      if (stem.length < 4 || stem === "index") continue;
       let stdout = "";
       try {
         const res = await runRaw(
-          ["grep", "-n", "-F", "--max-count=3", "-e", query, head, "--"],
+          ["grep", "-n", "-F", "-I", "--max-count=3", "-e", stem, head, "--"],
           { allowExit1: true, maxBuffer: PREPACK_MAX_GREP_BYTES },
         );
         if (res.exit1) continue;
@@ -326,7 +329,7 @@ export async function prepareCommitReview(
         if (matches.length >= PREPACK_MAX_CALLERS_PER_FILE) break;
       }
       if (matches.length === 0) continue;
-      callerSections.push(`### \`${file}\` (query: \`${query}\`)`, "", ...matches.map(entry => `- \`${entry}\``), "");
+      callerSections.push(`### \`${file}\` (query: \`${stem}\`)`, "", ...matches.map(entry => `- \`${entry}\``), "");
     }
     if (callerSections.length > 0) {
       lines.push("", "## Direct callers", "", ...callerSections);

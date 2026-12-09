@@ -198,6 +198,7 @@ export const MIGRATIONS: string[] = [
   `ALTER TABLE rules ADD COLUMN pipeline TEXT NOT NULL DEFAULT 'single'`,
   `ALTER TABLE commit_reviews ADD COLUMN stage TEXT NOT NULL DEFAULT 'single'`,
   `ALTER TABLE commit_reviews ADD COLUMN finder_candidates TEXT`,
+  `ALTER TABLE commit_reviews ADD COLUMN stage_started_at INTEGER`,
 ];
 
 type Row = Record<string, unknown>;
