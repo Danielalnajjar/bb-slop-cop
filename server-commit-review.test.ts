@@ -738,6 +738,28 @@ describe("later candidates for the same change", () => {
     }
   });
 
+  it("carries a finding an earlier round resolved into the next follow-up as closed, not open", async () => {
+    const HEAD_3 = "9".repeat(40);
+    const t = await setup({ prepare: preparing({ kind: "fix", tree: TREE, files: ["src/a.ts"], lines: 3, patchBase64: null }) });
+    try {
+      const priorId = await firstFindings(t);
+      const second = await t.start("feature-x", { head: HEAD_2 });
+      await t.idle(verdict(second.id, "pass", ["src/a.ts"], { prior: priorId, head: HEAD_2, earlier: [`- ${priorId}.F1 — resolved — charges once at \`${HEAD_2}:src/a.ts:1\``] }));
+      const secondPrompt = t.promptOf(1);
+      expect(secondPrompt).not.toContain("CLOSED EARLIER FINDINGS");
+      expect(secondPrompt).toContain("## FOLLOW-UP RULES");
+      const third = await t.start("feature-x", { head: HEAD_3 });
+      expect(third).toMatchObject({ mode: "follow-up", priorReviewId: second.id });
+      const prompt = t.promptOf(2);
+      expect(prompt).toContain("## CLOSED EARLIER FINDINGS (DO NOT REOPEN)");
+      expect(prompt).toContain(`"id":"${priorId}.F1"`);
+      expect(prompt).toContain("Comment once per pattern");
+      expect(prompt).not.toContain("    ## Notes");
+    } finally {
+      await t.stop();
+    }
+  });
+
   it("keeps an earlier finding open under its ID until a follow-up resolves it", async () => {
     const HEAD_3 = "9".repeat(40);
     const t = await setup({ prepare: preparing({ kind: "fix", tree: TREE, files: ["src/a.ts"], lines: 3, patchBase64: null }) });

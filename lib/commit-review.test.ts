@@ -404,6 +404,129 @@ describe("buildCommitPrompt", () => {
   });
 });
 
+describe("closed earlier findings and follow-up rules", () => {
+  const TREE = "d".repeat(40);
+  const rule = { name: "pr-review", prompt: "Flag bugs." } as Rule;
+  const finding = (id: string, title: string, state: "open" | "resolved", path = "src/a.ts:3", severity: "must-fix" | "note" = "must-fix") => ({
+    id, severity, state, path, title, text: `\`${path}\` — **${title}.** Fix it.`, raisedIn: id.split(".")[0]!,
+  });
+  const policy = commitPolicy({ prompt: "p", request: null });
+  function storeWith(rows: { id: string; startedAt: number; status?: string; key?: string; policy?: string; findings: ReturnType<typeof finding>[] }[]) {
+    const db = new Database(":memory:");
+    for (const sql of MIGRATIONS) db.exec(sql);
+    const store = createCommitReviewStore(db as never);
+    for (const row of rows) {
+      store.insert({
+        id: row.id, ruleId: "rule_1", ruleName: "pr-review", repo: "acme/widgets", changeKey: row.key ?? "branch-a",
+        policy: row.policy ?? policy, patchId: null, headSha: HEAD, baseSha: BASE, branch: "branch-a", mode: "full",
+        priorReviewId: null, interdiffTree: null, scopeNote: null, files: ["src/a.ts"], diffDelivery: "attached",
+        status: (row.status ?? "findings") as never, verdict: null, findings: row.findings as never, body: null, detail: null,
+        threadId: null, provider: null, model: null, modelSource: null, repairAttempted: false, repairMinVerdict: null,
+        repairRequestedAt: null, startedAt: row.startedAt, finishedAt: row.startedAt,
+      } as CommitReview);
+    }
+    return store;
+  }
+
+  it("lists resolved must-fix findings across a change's chain, minus open, other-key, other-policy and running rows", () => {
+    const store = storeWith([
+      { id: "c1", startedAt: 1, findings: [finding("c1.F1", "Charge once", "open"), finding("c1.F2", "Check owner", "open", "src/b.ts:9"), finding("c1.N1", "Name it", "open", "src/a.ts:1", "note")] },
+      { id: "c2", startedAt: 2, findings: [finding("c1.F1", "Charge once", "resolved"), finding("c1.F2", "Check owner", "open", "src/b.ts:9")] },
+      { id: "c3", startedAt: 3, status: "running", findings: [finding("c9.F1", "Running only", "resolved")] },
+      { id: "c4", startedAt: 4, key: "other", findings: [finding("c4.F1", "Other change", "resolved")] },
+      { id: "c5", startedAt: 5, policy: "other-policy", findings: [finding("c5.F1", "Other policy", "resolved")] },
+    ]);
+    const closed = store.listClosedMustFix("rule_1", "branch-a", policy, [finding("c1.F2", "Check owner", "open", "src/b.ts:9")] as never);
+    expect(closed.map(item => item.id)).toEqual(["c1.F1"]);
+  });
+
+  it("drops a closed finding that a later round reopened or that is open again under the same path and title", () => {
+    const store = storeWith([
+      { id: "c1", startedAt: 1, findings: [finding("c1.F1", "Charge once", "open"), finding("c1.F2", "Check owner", "open", "src/b.ts:9")] },
+      { id: "c2", startedAt: 2, findings: [finding("c1.F1", "Charge once", "resolved"), finding("c1.F2", "Check owner", "resolved", "src/b.ts:9")] },
+      { id: "c3", startedAt: 3, findings: [finding("c1.F1", "Charge once", "open")] },
+    ]);
+    expect(store.listClosedMustFix("rule_1", "branch-a", policy).map(item => item.id)).toEqual(["c1.F2"]);
+    const reraised = [finding("c3.F1", "Check owner.", "open", "src/b.ts:40")] as never;
+    expect(store.listClosedMustFix("rule_1", "branch-a", policy, reraised)).toEqual([]);
+  });
+
+  it("deduplicates by path and title and caps the list at 40", () => {
+    const many = Array.from({ length: 45 }, (_, index) => finding(`c1.F${index}`, `Defect ${index}`, "resolved", `src/f${index}.ts:1`));
+    const duplicate = finding("c2.F1", "Defect 0", "resolved", "src/f0.ts:77");
+    const store = storeWith([{ id: "c1", startedAt: 1, findings: many }, { id: "c2", startedAt: 2, findings: [duplicate] }]);
+    const closed = store.listClosedMustFix("rule_1", "branch-a", policy);
+    expect(closed).toHaveLength(40);
+    expect(new Set(closed.map(item => item.title)).size).toBe(40);
+  });
+
+  it("keeps the newest 40 closed findings when more accumulate", () => {
+    const many = Array.from({ length: 45 }, (_, index) => finding(`c1.F${index}`, `Defect ${index}`, "resolved", `src/f${index}.ts:1`));
+    const closed = storeWith([{ id: "c1", startedAt: 1, findings: many }]).listClosedMustFix("rule_1", "branch-a", policy);
+    expect(closed.map(item => item.id)).toEqual(many.slice(5).map(item => item.id));
+  });
+
+  it("bounds each closed finding's text in every prompt that lists it and gives the finder the same block", () => {
+    const long = { ...finding("commit_0.F1", "Charge once", "resolved"), text: "y".repeat(500) } as never;
+    const prompt = buildCommitPrompt(rule, followUp, prior, null, { closedEarlier: [long] });
+    expect(prompt).toContain(`"text":"${"y".repeat(240)}"`);
+    expect(prompt).not.toContain("y".repeat(241));
+    const review = { ...REVIEW, repo: "acme/widgets", branch: "b", mode: "full", priorReviewId: "commit_0" } as CommitReview;
+    const finder = buildCommitFinderPrompt(rule, review, prior, null, null, [long]);
+    expect(finder).toContain("## CLOSED EARLIER FINDINGS (DO NOT REOPEN)");
+    expect(finder).toContain(`"id":"commit_0.F1"`);
+    expect(finder).toContain("Never reopen");
+    expect(finder).not.toContain("y".repeat(241));
+    expect(finder).toContain('{"candidates":[]}');
+    for (const absent of [buildCommitFinderPrompt(rule, review, prior, null, null), buildCommitFinderPrompt(rule, review, prior, null, null, [])]) {
+      expect(absent).not.toContain("CLOSED EARLIER FINDINGS");
+    }
+  });
+
+  const prior = {
+    ...REVIEW, id: "commit_0", repo: "acme/widgets", branch: "b", mode: "full", status: "findings", verdict: "findings",
+    findings: [finding("commit_0.F2", "Check owner", "open", "src/b.ts:9")],
+  } as unknown as CommitReview;
+  const followUp = { ...REVIEW, repo: "acme/widgets", branch: "b", mode: "follow-up", priorReviewId: "commit_0", interdiffTree: TREE } as CommitReview;
+  const full = { ...REVIEW, repo: "acme/widgets", branch: "b", mode: "full", priorReviewId: "commit_0" } as CommitReview;
+  const closedEarlier = [finding("commit_0.F1", "Charge once", "resolved")] as never;
+
+  it("tells a follow-up to review only the delta, skip closed findings, comment once per pattern and ignore nits", () => {
+    const prompt = buildCommitPrompt(rule, followUp, prior, "slopcop-commit_1.patch", { closedEarlier });
+    expect(prompt).toContain("## CLOSED EARLIER FINDINGS (DO NOT REOPEN)");
+    expect(prompt).toContain('"id":"commit_0.F1"');
+    expect(prompt).toContain("Never reopen");
+    expect(prompt).toContain("## FOLLOW-UP RULES");
+    expect(prompt).toContain("Review only the new delta");
+    expect(prompt).toContain("Comment once per pattern");
+    expect(prompt).toContain("Ignore nits and non-blocking pre-existing code");
+    expect(prompt).toContain("Write no `## Notes` section");
+    expect(prompt).not.toContain("    ## Notes");
+    expect(prompt).toContain("Pre-existing (money|access|deletion|privacy)");
+    expect(prompt).toContain("- commit_0.F2 — ");
+  });
+
+  it("omits closed findings when none exist, and the follow-up rules on a full review", () => {
+    const noneClosed = buildCommitPrompt(rule, followUp, prior, null, { closedEarlier: [] });
+    expect(noneClosed).not.toContain("CLOSED EARLIER FINDINGS");
+    expect(noneClosed).toContain("## FOLLOW-UP RULES");
+    const fullPrompt = buildCommitPrompt(rule, full, prior, null, { closedEarlier });
+    expect(fullPrompt).toContain("## CLOSED EARLIER FINDINGS (DO NOT REOPEN)");
+    expect(fullPrompt).not.toContain("## FOLLOW-UP RULES");
+    expect(fullPrompt).toContain("    ## Notes");
+    expect(fullPrompt).toContain("`## Notes` is optional");
+    const first = buildCommitPrompt(rule, { ...REVIEW, repo: "acme/widgets", branch: "b", mode: "full" } as CommitReview, null, null);
+    expect(first).not.toContain("CLOSED EARLIER FINDINGS");
+    expect(first).not.toContain("FOLLOW-UP RULES");
+  });
+
+  it("asks the Stage 1 finder to consolidate repeated defect patterns into one candidate", () => {
+    const finder = buildCommitFinderPrompt(rule, { ...REVIEW, repo: "acme/widgets", branch: "b", mode: "full" } as CommitReview, null, null, null);
+    expect(finder).toContain("same defect pattern as one candidate that cites the other affected locations");
+    expect(finder).toContain('{"candidates":[]}');
+  });
+});
+
 describe("commitReviewStore extensions", () => {
   it("claims repair once, finds exact SHA verdicts across change keys, and counts active policy priors", () => {
     const db = new Database(":memory:");

@@ -7,7 +7,7 @@
 import { baselineAttributionInstructions } from "./finding-evidence";
 import { formatCarriedFindings, type CarriedFinding } from "./carry";
 import { buildMarker, buildHeader, OFF_DIFF_FINDINGS_HEADING, PRE_EXISTING_FINDINGS_HEADING, RESOLVED_FINDINGS_HEADING } from "./marker";
-import { formatPriorComments, type PriorComment } from "./prior";
+import { formatClosedFindings, formatPriorComments, type ClosedFinding, type PriorComment } from "./prior";
 import { REVIEW_GIT_OPTIONS } from "./review-delta";
 import type { PullRequest, Rule, Trigger } from "./types";
 
@@ -30,6 +30,8 @@ export interface DispatchContext {
   priorComments?: PriorComment[];
   /** Off-diff findings still open from this rule's earlier summaries on the PR. */
   carriedFindings?: CarriedFinding[];
+  /** Findings this rule already closed on the PR; the reviewer must not reopen them. */
+  closedFindings?: ClosedFinding[];
 }
 
 const SHADOW_BANNER = `## SHADOW MODE — DO NOT POST ANYTHING
@@ -94,6 +96,9 @@ If you have no findings at all, post nothing.${note}`;
 
 function formatBodyContract(context: DispatchContext): string {
   const { rule, pullRequest, runId } = context;
+  const preExistingClasses = context.incremental === undefined
+    ? "is money, access, deletion, privacy, or none"
+    : "is money, access, deletion, or privacy (this re-review omits non-blocking `Pre-existing (none)`\ndefects; list a sensitive-class finding only if the new delta exposes or touches it)";
   const summaryMarker = buildMarker({
     rule: rule.name,
     run: runId,
@@ -112,7 +117,8 @@ Each comment MUST begin with the SlopCop header and end with its marker. The
 marker is invisible on GitHub and is how SlopCop finds its own comments later;
 a comment without it cannot be attributed and will be reported as a failure.
 
-A line comment is one finding, not an audit memo. Starts with:
+A line comment is one finding, not an audit memo. When the same defect pattern
+repeats, post one finding and list the other locations in it. Starts with:
 
     ${buildHeader("inline", rule.name)} **Title.**
 
@@ -143,7 +149,7 @@ short explanation. For example:
 Put newly identified Pre-existing findings under
 \`${PRE_EXISTING_FINDINGS_HEADING}\`, never inline, so SlopCop can verify the
 citation before publishing. Use \`**Pre-existing (CLASS): Title.**\` where CLASS
-is money, access, deletion, privacy, or none. Include the finding's original
+${preExistingClasses}. Include the finding's original
 severity in the title. Cite \`${pullRequest.baseRefOid}:path:line\`, then write one
 sentence starting \`Unchanged impact:\` that says why the PR's own changes do not
 introduce or worsen the defect. Money, access, deletion and privacy findings
@@ -163,6 +169,26 @@ End the body with exactly:
 
 Replies use the inline header and a marker with \`kind=reply\`. Do not alter the
 marker text in any way.`;
+}
+
+/** Diff-scoped re-review rules; only an incremental review gets them. */
+function formatReReviewRules(): string {
+  return `## RE-REVIEW RULES
+
+This is a re-review of a later head. Hold it to the same bar as the first review,
+but only over what changed:
+
+1. Review only the new incremental delta, plus settling any still-open carried
+   findings above. Do not re-audit unchanged earlier code.
+2. Never reopen a finding listed under \`CLOSED EARLIER FINDINGS (DO NOT REOPEN)\`
+   unless the new delta itself directly reintroduces the fault.
+3. Comment once per pattern. If the same defect repeats across lines or files in
+   the delta, post one representative finding and list the other locations in
+   that comment. Do not open a duplicate comment for each.
+4. Ignore nits and pre-existing code: skip style nits, minor suggestions, and
+   non-blocking \`Pre-existing (none)\` defects. Report a
+   \`Pre-existing (money|access|deletion|privacy)\` finding only if the new delta
+   exposes or touches it.`;
 }
 
 function formatPullRequest({ pullRequest, rule, incremental }: DispatchContext): string {
@@ -206,6 +232,8 @@ export function buildPrompt(context: DispatchContext): string {
     : "";
   const prior = formatPriorComments(context.priorComments ?? []);
   const carried = formatCarriedFindings(context.carriedFindings ?? []);
+  const closed = formatClosedFindings(context.closedFindings ?? []);
+  const reReview = incremental === undefined ? "" : formatReReviewRules();
   const carriedScope = carried.length === 0 ? "" : ", plus the paths of the carried findings listed below";
 
   return `You are SlopCop, running the review rule \`${rule.name}\` against a pull request
@@ -271,7 +299,7 @@ ${baselineAttributionInstructions(reviewGit, base, head)}
 ## YOUR REVIEW INSTRUCTIONS
 
 ${rule.prompt.trim()}
-${prior.length === 0 ? "" : `\n${prior}\n`}${carried.length === 0 ? "" : `\n${carried}\n`}
+${prior.length === 0 ? "" : `\n${prior}\n`}${carried.length === 0 ? "" : `\n${carried}\n`}${closed.length === 0 ? "" : `\n${closed}\n`}${reReview.length === 0 ? "" : `\n${reReview}\n`}
 
 ${shadow ? SHADOW_BANNER : liveBanner(context.ghCommand?.trim() || "gh", context)}
 
