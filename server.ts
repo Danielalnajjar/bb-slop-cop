@@ -69,7 +69,7 @@ import {
   RESOLVED_FINDINGS_HEADING,
   parseMarker,
 } from "./lib/marker";
-import { collectPriorComments } from "./lib/prior";
+import { collectClosedFindings, collectPriorComments, type ClosedFinding } from "./lib/prior";
 import { CARRIED_SUFFIX, collectCarriedFindings, findSection, summaryFindings, uniqueFixClaims, type CarriedFinding } from "./lib/carry";
 import { hasBaselineEvidence, hasFixEvidence, snapshotFiles } from "./lib/finding-evidence";
 import { markFixedComments } from "./lib/fixed-comments";
@@ -1100,11 +1100,16 @@ export default async function plugin(bb: BbPluginApi) {
 
     let priorComments: ReturnType<typeof collectPriorComments> = [];
     let carriedFindings: CarriedFinding[] = [];
+    let closedFindings: ClosedFinding[] = [];
     try {
       const author = await requireReviewLogin();
       const read = await readCarry(reservation);
       priorComments = collectPriorComments([...read.issues, ...read.inline, ...read.reviews], rule.name, author);
       carriedFindings = read.carried;
+      closedFindings = collectClosedFindings(
+        [...read.issues, ...read.inline, ...read.reviews], rule.name, author,
+        { carried: carriedFindings, priorComments },
+      );
     } catch (error) {
       throwIfDispatchAborted();
       bb.log.warn(
@@ -1167,6 +1172,7 @@ export default async function plugin(bb: BbPluginApi) {
         ghCommand: botGhPath,
         priorComments,
         carriedFindings,
+        closedFindings,
       };
       if (!stillExpected()) return { runId, threadId: null };
       const hostId = environment.machine.type === "existing" ? environment.machine.hostId : null;
@@ -3160,6 +3166,9 @@ export default async function plugin(bb: BbPluginApi) {
                 ? { conflictedFiles: follow.conflictedFiles, revertedConflictedFiles: follow.revertedConflictedFiles }
                 : {}),
               ...(prepack === undefined ? {} : { prepackName: prepack.name }),
+              ...(prior === null ? {} : {
+                closedEarlier: commitReviews.listClosedMustFix(rule.id, target.changeKey, policy, openMustFix(prior)),
+              }),
             },
           );
       const title = stage === "finder"
