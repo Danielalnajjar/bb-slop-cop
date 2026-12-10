@@ -112,6 +112,16 @@ describe("buildPrompt re-review rules", () => {
     expect(prompt).toContain(`"title":"Charge once"`);
   });
 
+  it("drops the Pre-existing (none) class from an incremental review's body contract only", () => {
+    const incrementalPrompt = buildPrompt({ ...context, previousVerifiedHead: "d".repeat(40), incremental });
+    expect(incrementalPrompt).not.toContain("privacy, or none");
+    expect(incrementalPrompt).toContain("is money, access, deletion, or privacy (this re-review omits non-blocking `Pre-existing (none)`");
+    expect(incrementalPrompt).toContain("only if the new delta exposes or touches it");
+    const full = buildPrompt(context);
+    expect(full).toContain("where CLASS\nis money, access, deletion, privacy, or none. Include");
+    expect(full).not.toContain("this re-review omits");
+  });
+
   it("gives an incremental review the rules even with no closed findings, and leaves a full review without them", () => {
     const withoutClosed = buildPrompt({ ...context, previousVerifiedHead: "d".repeat(40), incremental });
     expect(withoutClosed).toContain("## RE-REVIEW RULES");

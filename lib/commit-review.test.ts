@@ -460,6 +460,29 @@ describe("closed earlier findings and follow-up rules", () => {
     expect(new Set(closed.map(item => item.title)).size).toBe(40);
   });
 
+  it("keeps the newest 40 closed findings when more accumulate", () => {
+    const many = Array.from({ length: 45 }, (_, index) => finding(`c1.F${index}`, `Defect ${index}`, "resolved", `src/f${index}.ts:1`));
+    const closed = storeWith([{ id: "c1", startedAt: 1, findings: many }]).listClosedMustFix("rule_1", "branch-a", policy);
+    expect(closed.map(item => item.id)).toEqual(many.slice(5).map(item => item.id));
+  });
+
+  it("bounds each closed finding's text in every prompt that lists it and gives the finder the same block", () => {
+    const long = { ...finding("commit_0.F1", "Charge once", "resolved"), text: "y".repeat(500) } as never;
+    const prompt = buildCommitPrompt(rule, followUp, prior, null, { closedEarlier: [long] });
+    expect(prompt).toContain(`"text":"${"y".repeat(240)}"`);
+    expect(prompt).not.toContain("y".repeat(241));
+    const review = { ...REVIEW, repo: "acme/widgets", branch: "b", mode: "full", priorReviewId: "commit_0" } as CommitReview;
+    const finder = buildCommitFinderPrompt(rule, review, prior, null, null, [long]);
+    expect(finder).toContain("## CLOSED EARLIER FINDINGS (DO NOT REOPEN)");
+    expect(finder).toContain(`"id":"commit_0.F1"`);
+    expect(finder).toContain("Never reopen");
+    expect(finder).not.toContain("y".repeat(241));
+    expect(finder).toContain('{"candidates":[]}');
+    for (const absent of [buildCommitFinderPrompt(rule, review, prior, null, null), buildCommitFinderPrompt(rule, review, prior, null, null, [])]) {
+      expect(absent).not.toContain("CLOSED EARLIER FINDINGS");
+    }
+  });
+
   const prior = {
     ...REVIEW, id: "commit_0", repo: "acme/widgets", branch: "b", mode: "full", status: "findings", verdict: "findings",
     findings: [finding("commit_0.F2", "Check owner", "open", "src/b.ts:9")],

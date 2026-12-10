@@ -3154,8 +3154,9 @@ export default async function plugin(bb: BbPluginApi) {
       // Preparation fetched head into this machine's checkout, so BB creates
       // the worktree from that exact commit rather than a branch that can move.
       const environment = await waitForWork(() => pinnedReviewEnvironment(bb.sdk, request, target.headSha));
+      const closedEarlier = prior === null ? [] : commitReviews.listClosedMustFix(rule.id, target.changeKey, policy, openMustFix(prior));
       const prompt = stage === "finder"
-        ? buildCommitFinderPrompt(rule, review, prior, patch?.name ?? null, prepack?.name ?? null)
+        ? buildCommitFinderPrompt(rule, review, prior, patch?.name ?? null, prepack?.name ?? null, closedEarlier)
         : buildCommitPrompt(
             rule,
             review,
@@ -3166,9 +3167,7 @@ export default async function plugin(bb: BbPluginApi) {
                 ? { conflictedFiles: follow.conflictedFiles, revertedConflictedFiles: follow.revertedConflictedFiles }
                 : {}),
               ...(prepack === undefined ? {} : { prepackName: prepack.name }),
-              ...(prior === null ? {} : {
-                closedEarlier: commitReviews.listClosedMustFix(rule.id, target.changeKey, policy, openMustFix(prior)),
-              }),
+              closedEarlier,
             },
           );
       const title = stage === "finder"

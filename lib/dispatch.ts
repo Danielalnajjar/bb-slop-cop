@@ -96,6 +96,9 @@ If you have no findings at all, post nothing.${note}`;
 
 function formatBodyContract(context: DispatchContext): string {
   const { rule, pullRequest, runId } = context;
+  const preExistingClasses = context.incremental === undefined
+    ? "is money, access, deletion, privacy, or none"
+    : "is money, access, deletion, or privacy (this re-review omits non-blocking `Pre-existing (none)`\ndefects; list a sensitive-class finding only if the new delta exposes or touches it)";
   const summaryMarker = buildMarker({
     rule: rule.name,
     run: runId,
@@ -146,7 +149,7 @@ short explanation. For example:
 Put newly identified Pre-existing findings under
 \`${PRE_EXISTING_FINDINGS_HEADING}\`, never inline, so SlopCop can verify the
 citation before publishing. Use \`**Pre-existing (CLASS): Title.**\` where CLASS
-is money, access, deletion, privacy, or none. Include the finding's original
+${preExistingClasses}. Include the finding's original
 severity in the title. Cite \`${pullRequest.baseRefOid}:path:line\`, then write one
 sentence starting \`Unchanged impact:\` that says why the PR's own changes do not
 introduce or worsen the defect. Money, access, deletion and privacy findings
