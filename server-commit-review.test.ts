@@ -1176,6 +1176,26 @@ describe("finder-verifier pipeline", () => {
     }
   });
 
+  it("forwards a well-formed Land test-growth advisory to preparation, and drops anything else without failing the start", async () => {
+    const inputs: Array<Record<string, unknown>> = [];
+    const t = await setup({ prepare: input => { inputs.push(input as Record<string, unknown>); return READY_PREPACK; } });
+    try {
+      await enableFinderVerifier(t);
+      const good = `Base: ${BASE}\nHead: ${HEAD}\nTree: ${"c".repeat(40)}\nnet +894 executable test lines`;
+      const bad = ["no header", `Base: ${BASE}\nHead: ${HEAD}\nTree: ${"c".repeat(40)}\n${"x".repeat(6144)}`];
+      const cases = [good, ...bad];
+      for (const [index, text] of cases.entries()) {
+        const result = await t.cli(...t.startArgs(`feature-${index}`), "--test-growth", text, "--json");
+        expect(result.exitCode).toBe(0);
+      }
+      const bare = await t.cli(...t.startArgs("feature-bare"), "--test-growth", "--json");
+      expect(bare.exitCode).toBe(0);
+      expect(inputs.map(input => input.testGrowth)).toEqual([good, undefined, undefined, undefined]);
+    } finally {
+      await t.stop();
+    }
+  });
+
   it("skips Stage 2 and finishes pass when Stage 1 finder returns 0 candidates with no open prior findings", async () => {
     let preparedInput: unknown;
     const t = await setup({

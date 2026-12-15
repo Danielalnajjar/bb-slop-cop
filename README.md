@@ -421,7 +421,7 @@ Check, no run row, and no dedupe against the rule's PR reviews.
 
 ```sh
 bb slopcop commit-review start <rule> --head <sha> --base <sha> --branch <branch> \
-  --change-key <key> [--patch-id <id>] --json
+  --change-key <key> [--patch-id <id>] [--test-growth <text>] --json
 bb slopcop commit-review show <id> --wait 120 --json   # repeat until status is not running
 bb slopcop commit-review cancel <id>
 bb slopcop commit-review list [--limit N]
@@ -456,6 +456,19 @@ reviewed.
 The patch is attached to the review thread when it is 2 MiB or smaller
 (`diffDelivery: "attached"`). A larger patch is not attached; the reviewer is
 told to read it from Git in parts (`diffDelivery: "worktree"`).
+
+### Test-growth advisory
+
+`--test-growth` is one optional argument of at most 6144 UTF-8 bytes: the lines
+`Base: <sha>`, `Head: <sha>` and `Tree: <sha>` (lowercase, 40 hex), then the text.
+A landing command passes the exact `--base`, the exact `--head` and that head's
+tree. For a `finder-verifier` rule's `full` review, the host reads `<head>^{tree}`
+and, only when all three match, appends the text to the pre-pack attachment as a
+final `## Land test-growth advisory` section, in a code fence, as read-only data.
+Anything else (missing, oversize, a bad header, a different base, head or tree, a
+single-pipeline rule, a `follow-up` or `carried` review) adds nothing and fails
+nothing. The text is not stored, not part of the policy hash, verdict reuse or
+carry lookups, and not in any prompt text.
 
 ### One full review per change
 
