@@ -42,6 +42,7 @@ import {
   type CommitReviewOutcome,
 } from "./lib/commit-review";
 import type { CommitPreparation } from "./lib/review-delta";
+import { parseTestGrowth } from "./lib/test-growth";
 import {
   buildLeanCodexArgs,
   buildLeanCodexEnvEntries,
@@ -2968,7 +2969,7 @@ export default async function plugin(bb: BbPluginApi) {
     return { hostId: machine.hostId, path: source.path };
   }
 
-  type CommitTarget = { headSha: string; baseSha: string; branch: string; changeKey: string; patchId: string | null };
+  type CommitTarget = { headSha: string; baseSha: string; branch: string; changeKey: string; patchId: string | null; testGrowth?: string };
 
   /**
    * One review lifecycle per rule and change key at a time, so a candidate's
@@ -3060,6 +3061,7 @@ export default async function plugin(bb: BbPluginApi) {
         maxLines: FOLLOW_UP_MAX_LINES,
         maxFileRatio: FOLLOW_UP_MAX_FILE_RATIO,
         ...(useFinderVerifier ? { includePrepack: true } : {}),
+        ...(useFinderVerifier && target.testGrowth !== undefined ? { testGrowth: target.testGrowth } : {}),
       }, { hostId: source.hostId, signal: watcherSignal ? AbortSignal.any([watcherSignal, timeout]) : timeout });
     } catch (error) {
       watcherSignal?.throwIfAborted();
@@ -3755,7 +3757,7 @@ export default async function plugin(bb: BbPluginApi) {
         name: "commit-review",
         summary: "Review an exact base..head commit range with no pull request; posts nothing",
         usage:
-          `bb slopcop commit-review start <rule> --head <sha> --base <sha> --branch <branch> --change-key <key> [--patch-id <id>] [--json] | show <id> [--wait <seconds ≤${COMMIT_REVIEW_MAX_WAIT_SECONDS}>] [--json] | cancel <id> [--json] | list [--limit N] [--json]`,
+          `bb slopcop commit-review start <rule> --head <sha> --base <sha> --branch <branch> --change-key <key> [--patch-id <id>] [--test-growth <text>] [--json] | show <id> [--wait <seconds ≤${COMMIT_REVIEW_MAX_WAIT_SECONDS}>] [--json] | cancel <id> [--json] | list [--limit N] [--json]`,
       },
     ],
     async run(argv) {
@@ -3777,7 +3779,7 @@ export default async function plugin(bb: BbPluginApi) {
 
         if (command === "commit-review") {
           const usage =
-            `Usage: bb slopcop commit-review start <rule> --head <sha> --base <sha> --branch <branch> --change-key <key> [--patch-id <id>] [--json]\n` +
+            `Usage: bb slopcop commit-review start <rule> --head <sha> --base <sha> --branch <branch> --change-key <key> [--patch-id <id>] [--test-growth <text>] [--json]\n` +
             `       bb slopcop commit-review show <id> [--wait <seconds ≤${COMMIT_REVIEW_MAX_WAIT_SECONDS}>] [--json]\n` +
             `       bb slopcop commit-review cancel <id> [--json]\n` +
             `       bb slopcop commit-review list [--limit N] [--json]`;
@@ -3809,12 +3811,18 @@ export default async function plugin(bb: BbPluginApi) {
             if (patchId !== undefined && !/^[0-9a-f]{40,64}$/.test(patchId)) {
               return fail("--patch-id must be a lowercase hex patch id");
             }
+            // Optional Land context. Anything not usable is dropped, never an error.
+            const testGrowthArg = argv[argv.indexOf("--test-growth") + 1];
+            const testGrowth = argv.includes("--test-growth") && testGrowthArg !== undefined && parseTestGrowth(testGrowthArg) !== null
+              ? testGrowthArg
+              : undefined;
             return print(await startCommitReview(resolveRule(ruleRef), {
               headSha: assertSha(value("head"), "head"),
               baseSha: assertSha(value("base"), "base"),
               branch,
               changeKey,
               patchId: patchId ?? null,
+              ...(testGrowth === undefined ? {} : { testGrowth }),
             }));
           }
           if (sub === "show") {

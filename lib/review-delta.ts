@@ -108,6 +108,7 @@ export const commitPrepareContract = defineRpcContract({
       maxLines: z.number().int().nonnegative(),
       maxFileRatio: z.number().positive().max(1).optional(),
       includePrepack: z.boolean().optional(),
+      testGrowth: z.string().optional(),
     }),
     output: z.discriminatedUnion("kind", [
       z.object({ kind: z.literal("refused"), detail: z.string() }),

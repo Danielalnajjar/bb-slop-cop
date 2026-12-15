@@ -527,3 +527,87 @@ describe("unlistablePath", () => {
     expect(unlistablePath(path)).toBe(expected);
   });
 });
+
+describe("prepareCommitReview with a test-growth advisory", () => {
+  const advisoryFor = (base: string, head: string, tree: string, body = "net +894 executable test lines") =>
+    `Base: ${base}\nHead: ${head}\nTree: ${tree}\n${body}`;
+  const prepack = async (
+    checkout: string,
+    target: { head: string; base: string; prior?: { head: string; base: string } },
+    testGrowth?: string,
+  ) => {
+    const result = await prepareCommitReview(
+      {
+        repo: "Acme/Widgets", sourcePath: checkout, head: target.head, base: target.base,
+        prior: target.prior ?? null, maxLines: 600, includePrepack: true,
+        ...(testGrowth === undefined ? {} : { testGrowth }),
+      },
+      new AbortController().signal,
+    );
+    if (result.kind !== "ready") throw new Error(result.detail);
+    return { result, markdown: result.prepackBase64 == null ? null : decode(result.prepackBase64) };
+  };
+
+  it("appends the advisory for the exact pinned base, head and tree and leaves the rest of the pre-pack unchanged", async () => {
+    const { checkout, git, commit } = repos();
+    const base = commit(null, { "src/a.ts": "export const a = 1;\n" });
+    const head = commit(base, { "src/a.ts": "export const a = 2;\n", "src/a.test.ts": "x\n" });
+    const tree = git("rev-parse", `${head}^{tree}`);
+    const plain = (await prepack(checkout, { head, base })).markdown!;
+    const withAdvisory = (await prepack(checkout, { head, base }, advisoryFor(base, head, tree))).markdown!;
+    expect(withAdvisory.startsWith(plain)).toBe(true);
+    expect(withAdvisory.slice(plain.length)).toContain("## Land test-growth advisory");
+    expect(withAdvisory).toContain("net +894 executable test lines");
+  });
+
+  it.each([
+    ["base", (b: string, h: string, t: string) => advisoryFor("1".repeat(40), h, t)],
+    ["head", (b: string, h: string, t: string) => advisoryFor(b, "1".repeat(40), t)],
+    ["tree", (b: string, h: string) => advisoryFor(b, h, "1".repeat(40))],
+    ["header", (_b: string, _h: string, _t: string) => "net +1 executable test line"],
+  ])("adds nothing when the advisory's %s does not match", async (_name, make) => {
+    const { checkout, git, commit } = repos();
+    const base = commit(null, { "src/a.ts": "export const a = 1;\n" });
+    const head = commit(base, { "src/a.ts": "export const a = 2;\n" });
+    const advisory = make(base, head, git("rev-parse", `${head}^{tree}`));
+    const plain = await prepack(checkout, { head, base });
+    expect(await prepack(checkout, { head, base }, advisory)).toEqual(plain);
+  });
+
+  it("is not built without a pre-pack, and not added to a follow-up or carried review", async () => {
+    const { checkout, git, commit } = repos();
+    const b1 = commit(null, { "a.txt": lines(10), "c.txt": "c\n" });
+    const h1 = commit(b1, { "a.txt": lines(10).replace("line 3", "changed 3") });
+    const b2 = commit(b1, { "b.txt": "unrelated\n" });
+    const same = commit(b2, { "a.txt": lines(10).replace("line 3", "changed 3") });
+    const fixed = commit(b2, { "a.txt": lines(10).replace("line 3", "changed 3").replace("line 7", "fixed 7") });
+    const noPrepack = await prepareCommitReview(
+      { repo: "Acme/Widgets", sourcePath: checkout, head: same, base: b2, prior: null, maxLines: 600,
+        testGrowth: advisoryFor(b2, same, git("rev-parse", `${same}^{tree}`)) },
+      new AbortController().signal,
+    );
+    expect("prepackBase64" in noPrepack).toBe(false);
+    const prior = { head: h1, base: b1 };
+    const carried = await prepack(checkout, { head: same, base: b2, prior }, advisoryFor(b2, same, git("rev-parse", `${same}^{tree}`)));
+    expect(carried.result).toMatchObject({ follow: { kind: "unchanged" }, prepackBase64: null });
+    const followUp = await prepack(checkout, { head: fixed, base: b2, prior }, advisoryFor(b2, fixed, git("rev-parse", `${fixed}^{tree}`)));
+    expect(followUp.result).toMatchObject({ follow: { kind: "fix" } });
+    expect(followUp.markdown).not.toContain("test-growth");
+  });
+
+  it("keeps the whole pre-pack within 64 KiB when the base pre-pack alone would fill it", async () => {
+    const { checkout, git, commit } = repos();
+    const base = commit(null, { "README.md": "init\n" });
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 25; i++) {
+      const imports = Array.from({ length: 40 }, (_, j) => `import { fn_${i}_${j} } from './very/long/module/path/segment_${i}_${j}_${"x".repeat(80)}';`).join("\n");
+      files[`src/mod_${String(i).padStart(2, "0")}.ts`] = `${imports}\n`;
+    }
+    const head = commit(base, files);
+    const { markdown } = await prepack(checkout, { head, base }, advisoryFor(base, head, git("rev-parse", `${head}^{tree}`)));
+    expect(Buffer.byteLength(markdown!, "utf8")).toBeLessThanOrEqual(64 * 1024);
+    expect(markdown).toContain("...(truncated to 64 KiB)");
+    expect(markdown!.trimEnd().endsWith("```")).toBe(true);
+    expect(markdown).toContain("net +894 executable test lines");
+  });
+});

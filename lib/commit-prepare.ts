@@ -14,6 +14,7 @@ import {
   REVIEW_GIT_OPTIONS,
   reviewSha,
 } from "./review-delta";
+import { testGrowthSection } from "./test-growth";
 
 const GIT_TIMEOUT_MS = 45_000;
 const MAX_LIST_BYTES = 16 * 1024 * 1024;
@@ -42,6 +43,8 @@ export interface CommitPrepareInput {
   maxLines: number;
   maxFileRatio?: number;
   includePrepack?: boolean;
+  /** Land's test-growth advisory; appended to a full review's pre-pack when it names exactly this base, head and head tree. */
+  testGrowth?: string;
 }
 
 class GitExit extends Error {
@@ -250,7 +253,9 @@ export async function prepareCommitReview(
       return { kind: "ready", files, patchBase64, follow };
     }
     const prepackFiles = follow?.kind === "fix" ? follow.files : files;
-    const prepackBase64 = follow?.kind === "unchanged" ? null : await buildPrepack(prepackFiles);
+    const prepackBase64 = follow?.kind === "unchanged"
+      ? null
+      : await buildPrepack(prepackFiles, follow?.kind === "fix" ? null : await advisorySection());
     return { kind: "ready", files, patchBase64, follow, prepackBase64 };
   } catch (error) {
     signal.throwIfAborted();
@@ -262,7 +267,18 @@ export async function prepareCommitReview(
    * changed files, imports for up to 20 non-test/non-generated code files, and bounded
    * direct callers via `git grep`. Never mutates or reads the working tree.
    */
-  async function buildPrepack(targetFiles: string[]): Promise<string> {
+  async function advisorySection(): Promise<string | null> {
+    if (input.testGrowth === undefined) return null;
+    try {
+      return testGrowthSection(input.testGrowth, { base, head, tree: await read(["rev-parse", `${head}^{tree}`]) });
+    } catch (error) {
+      // The advisory is optional context: no tree, no advisory.
+      signal.throwIfAborted();
+      return null;
+    }
+  }
+
+  async function buildPrepack(targetFiles: string[], advisory: string | null): Promise<string> {
     const deadline = Date.now() + PREPACK_TIME_BUDGET_MS;
     const codeFiles = targetFiles.filter(isPrepackCodeFile).slice(0, PREPACK_MAX_CODE_FILES);
     const lines: string[] = [
@@ -335,7 +351,9 @@ export async function prepareCommitReview(
       lines.push("", "## Direct callers", "", ...callerSections);
     }
 
-    const markdown = truncateUtf8Bytes(`${lines.join("\n").trimEnd()}\n`, MAX_PREPACK_BYTES);
+    const reserved = advisory === null ? 0 : Buffer.byteLength(advisory, "utf8") + 1;
+    const markdown = truncateUtf8Bytes(`${lines.join("\n").trimEnd()}\n`, MAX_PREPACK_BYTES - reserved)
+      + (advisory === null ? "" : `\n${advisory}`);
     return Buffer.from(markdown, "utf8").toString("base64");
   }
 
