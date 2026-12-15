@@ -262,11 +262,6 @@ export async function prepareCommitReview(
     return refused(error instanceof Error ? error.message : String(error));
   }
 
-  /**
-   * Builds a deterministic Markdown pre-pack strictly from committed objects at `head`:
-   * changed files, imports for up to 20 non-test/non-generated code files, and bounded
-   * direct callers via `git grep`. Never mutates or reads the working tree.
-   */
   async function advisorySection(): Promise<string | null> {
     if (input.testGrowth === undefined) return null;
     try {
@@ -278,6 +273,12 @@ export async function prepareCommitReview(
     }
   }
 
+  /**
+   * Builds a deterministic Markdown pre-pack strictly from committed objects at `head`:
+   * changed files, imports for up to 20 non-test/non-generated code files, and bounded
+   * direct callers via `git grep`. Never mutates or reads the working tree. The
+   * advisory, when given, is appended after the size cap.
+   */
   async function buildPrepack(targetFiles: string[], advisory: string | null): Promise<string> {
     const deadline = Date.now() + PREPACK_TIME_BUDGET_MS;
     const codeFiles = targetFiles.filter(isPrepackCodeFile).slice(0, PREPACK_MAX_CODE_FILES);
