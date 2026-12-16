@@ -292,4 +292,15 @@ describe("commit-review show timing", () => {
     expect(textReply.stdout).toMatch(/timing: elapsed 2m; format repair 0 of 1; waited 0s of 0s/);
     await harness.lifecycle.dispose();
   });
+
+  it("refuses a run id it has no record of instead of showing or verifying the newest run", async () => {
+    const { harness } = await setup();
+    const commitId = await harness.behavior.runCli(["show", "commit_missing_1", "--json"]);
+    expect(commitId.exitCode).toBe(1);
+    expect(commitId.stderr).toBe("no such run: commit_missing_1 is a commit review; use bb slopcop commit-review show commit_missing_1");
+    const unknown = await harness.behavior.runCli(["verify", "run_missing_1"]);
+    expect(unknown.exitCode).toBe(1);
+    expect(unknown.stderr).toBe("no such run: run_missing_1");
+    await harness.lifecycle.dispose();
+  });
 });
