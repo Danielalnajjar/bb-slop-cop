@@ -3769,6 +3769,15 @@ export default async function plugin(bb: BbPluginApi) {
       const json = has("json");
       const ok = (stdout: string) => ({ exitCode: 0, stdout });
       const fail = (stderr: string) => ({ exitCode: 1, stderr });
+      // No id means the newest run; an id that names no run is refused, never answered with another run.
+      const runNamed = (id: string): Run | string => {
+        if (id === "" || id.startsWith("--")) return store.listRuns({ limit: 1 })[0] ?? "no runs recorded";
+        const run = store.getRun(id);
+        if (run !== null) return run;
+        return id.startsWith("commit_")
+          ? `no such run: ${id} is a commit review; use bb slopcop commit-review show ${id}`
+          : `no such run: ${id}`;
+      };
 
       try {
         const [command, rawSub] = argv;
@@ -4168,11 +4177,8 @@ export default async function plugin(bb: BbPluginApi) {
         }
 
         if (command === "verify") {
-          const target = argv[1] ?? "";
-          const run =
-            (target === "" ? null : store.getRun(target)) ??
-            store.listRuns({ limit: 1 })[0];
-          if (run === undefined || run === null) return fail("no such run");
+          const run = runNamed(argv[1] ?? "");
+          if (typeof run === "string") return fail(run);
           const blocked = liveVerifyBlockReason(run);
           if (blocked !== null) return fail(blocked);
           const runVerify = () => verifyLive({
@@ -4225,9 +4231,8 @@ export default async function plugin(bb: BbPluginApi) {
         }
 
         if (command === "show") {
-          const runId = argv[1] ?? "";
-          const run = store.getRun(runId) ?? store.listRuns({ limit: 1 })[0];
-          if (run === undefined || run === null) return fail("no such run");
+          const run = runNamed(argv[1] ?? "");
+          if (typeof run === "string") return fail(run);
           const comments = store.listComments(run.id);
           if (json) return ok(JSON.stringify({ run, comments }, null, 2));
           const header =
