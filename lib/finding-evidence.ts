@@ -46,6 +46,37 @@ export function snapshotFiles(gh: Pick<GhClient, "request">, repo: string) {
 
 export type ReadSnapshotFile = ReturnType<typeof snapshotFiles>;
 
+/**
+ * Answers whether a path is missing from the tree at a commit, walking one
+ * directory listing per segment. Only a listing that was read and does not
+ * name the path counts as absent; a failed or truncated read counts as present.
+ */
+export function snapshotTree(gh: Pick<GhClient, "request">, repo: string) {
+  return async (sha: string, path: string): Promise<boolean> => {
+    const parts = path.split("/");
+    if (parts.some(part => part === "" || part === "." || part === "..")) return false;
+    type Tree = { truncated?: boolean; tree?: { path?: string; type?: string; sha?: string }[] };
+    try {
+      let tree = sha;
+      for (const [index, part] of parts.entries()) {
+        const listing = await gh.request("GET", `repos/${repo}/git/trees/${tree}`) as Tree | null;
+        if (!Array.isArray(listing?.tree)) return false;
+        const entry = listing.tree.find(item => item.path === part);
+        if (entry === undefined) return listing.truncated !== true;
+        if (index === parts.length - 1) return false;
+        if (entry.type !== "tree") return true;
+        if (typeof entry.sha !== "string") return false;
+        tree = entry.sha;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+}
+
+export type AbsentAt = ReturnType<typeof snapshotTree>;
+
 async function hasSourceLine(read: ReadSnapshotFile, sha: string, text: string): Promise<boolean> {
   for (const { path, line } of citedLines(text, sha)) {
     if ((await read(sha, path))?.[line - 1]?.trim()) return true;

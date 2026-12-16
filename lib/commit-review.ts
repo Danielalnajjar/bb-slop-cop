@@ -15,7 +15,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { Database } from "./db";
 import { COMMIT_DIFF_OPTIONS, REVIEW_GIT_OPTIONS } from "./review-delta";
-import { baselineAttributionInstructions, hasBaselineEvidence, type ReadSnapshotFile } from "./finding-evidence";
+import { baselineAttributionInstructions, hasBaselineEvidence, type AbsentAt, type ReadSnapshotFile } from "./finding-evidence";
 import { citesResolvedHeadLine, isUncitedPreExistingNote, parseFindingBullet } from "./carry";
 import { incompleteReviewReason } from "./verify";
 import type { GhClient } from "./gh";
@@ -350,6 +350,27 @@ export function openMustFix(review: Pick<CommitReview, "findings">): CommitFindi
   return review.findings.filter(finding => finding.severity === "must-fix" && finding.state === "open");
 }
 
+/** A finding's file: its location without a trailing `:line` or `:start-end`. */
+function findingFile(finding: Pick<CommitFinding, "path">): string | null {
+  return finding.path === null ? null : finding.path.replace(/:[1-9]\d*(?:[-–][1-9]\d*)?$/u, "");
+}
+
+/**
+ * The files of earlier findings that this range changed and the head no longer
+ * has. A resolved finding in such a file needs no head line citation: no line
+ * is left to cite.
+ */
+export async function deletedFindingFiles(
+  absent: AbsentAt,
+  review: Pick<CommitReview, "headSha" | "files">,
+  earlier: CommitFinding[],
+): Promise<Set<string>> {
+  const changed = new Set(review.files);
+  const files = [...new Set(earlier.map(findingFile).filter((file): file is string => file !== null && changed.has(file)))];
+  const gone = await Promise.all(files.map(file => absent(review.headSha, file)));
+  return new Set(files.filter((_, index) => gone[index]));
+}
+
 export function assertSha(value: string | undefined, flag: string): string {
   if (value === undefined || !SHA_RE.test(value)) {
     throw new Error(`--${flag} must be a full 40-character lowercase commit SHA`);
@@ -569,7 +590,8 @@ ${earlier.length === 0 ? "None." : earlier.map(formatPriorFinding).join("\n")}`
   once each, as \`- <id> — resolved — <what fixed it>\` or \`- <id> — open — <why>\`.
   A finding is resolved only if the code at ${head} no longer has the problem.
   Cite \`${head}:path:line\` and explain what removed the fault. An author reply
-  is not proof.
+  is not proof. If the range deleted the finding's file, say so instead;
+  SlopCop checks that the file is gone at ${head}.
   With no earlier findings, write only \`None.\`
 - Under \`${MUST_FIX_HEADING}\`, list only additional must-fix problems ${followUp ? "introduced by the fix, plus sensitive Pre-existing findings the rule keeps blocking" : "in the full range"}.
 `
@@ -881,7 +903,8 @@ ${earlier.length === 0 ? "None." : earlier.map(formatPriorFinding).join("\n")}`
   once each, as \`- <id> — resolved — <what fixed it>\` or \`- <id> — open — <why>\`.
   A finding is resolved only if the code at ${head} no longer has the problem.
   Cite \`${head}:path:line\` and explain what removed the fault. An author reply
-  is not proof.
+  is not proof. If the range deleted the finding's file, say so instead;
+  SlopCop checks that the file is gone at ${head}.
   With no earlier findings, write only \`None.\`
 - Under \`${MUST_FIX_HEADING}\`, list only verified must-fix problems from the candidates above.
 `
@@ -1141,7 +1164,6 @@ function checkRepairEligibility(
   const reviewedPaths = new Set<string>();
   const mustFixNonNone: string[] = [];
   const earlierBullets: string[] = [];
-  const expectedPaths = new Set(review.files);
   const allowedHeadings = new Set([
     MUST_FIX_HEADING.toLowerCase(),
     NOTES_HEADING.toLowerCase(),
@@ -1212,7 +1234,8 @@ function checkRepairEligibility(
   if (verdictLineCount > 1) return null;
   if (verdictLineCount === 1 && verdictLineValue !== markerVerdict) return null;
   if (reviewedSections !== 1) return null;
-  if (reviewedPaths.size !== expectedPaths.size || review.files.some(path => !reviewedPaths.has(path))) return null;
+  const coverage = matchReviewedPaths(reviewedPaths, review.files);
+  if (coverage.missing.length > 0 || coverage.extra.length > 0) return null;
 
   let anyEarlierOpen = false;
   const resolvedEarlierIds = new Set<string>();
@@ -1221,7 +1244,10 @@ function checkRepairEligibility(
     if (m === null) continue;
     const state = m[2]!.toLowerCase();
     if (state === "open") anyEarlierOpen = true;
-    else if (state === "resolved") resolvedEarlierIds.add(m[1]!);
+    else if (state === "resolved") {
+      const finding = findEarlier(earlier, m[1]!);
+      if (finding !== undefined) resolvedEarlierIds.add(finding.id);
+    }
   }
   const hasMustFixContent = mustFixNonNone.length > 0;
   if (markerVerdict === "pass") {
@@ -1266,6 +1292,50 @@ function sections(lines: string[], allowed: readonly string[]): Section[] | stri
 
 const BULLET_RE = /^\s*(?:[-*+]|\d+[.)])\s+(.*)$/;
 const FINDING_RE = /^`([^`]+)`\s*(?:[—–-]+\s*)?(?:\*\*(.+?)\*\*)?/;
+/**
+ * Finds an earlier finding by ID. A reviewer who garbles only the `commit_`
+ * prefix still names one finding when the run token after the first `_`
+ * (eight or more characters) and the finding number match exactly one ID;
+ * an edit-distance match could turn F1 into F2, so none is tried.
+ */
+function findEarlier(earlier: CommitFinding[], id: string): CommitFinding | undefined {
+  const exact = earlier.find(finding => finding.id === id);
+  if (exact !== undefined) return exact;
+  const tail = (value: string) => value.slice(value.indexOf("_") + 1);
+  if (!id.includes("_") || !/^[a-z0-9]{8,}\.[FN]\d+$/i.test(tail(id))) return undefined;
+  const matches = earlier.filter(finding => finding.id.includes("_") && tail(finding.id) === tail(id));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+/**
+ * Matches the reviewed-files list to the changed paths. A listed path outside
+ * the range stands for one unlisted changed path only when the two have the
+ * same depth and basename and differ in exactly one directory, and neither has
+ * another such partner; a mistyped directory then never covers a second or
+ * ambiguous file.
+ */
+function matchReviewedPaths(listed: ReadonlySet<string>, files: string[]): { missing: string[]; extra: string[] } {
+  const changed = new Set(files);
+  const missing = files.filter(path => !listed.has(path));
+  const extra = [...listed].filter(path => !changed.has(path));
+  const oneDirApart = (a: string, b: string) => {
+    const left = a.split("/");
+    const right = b.split("/");
+    if (left.length !== right.length || left.at(-1) !== right.at(-1)) return false;
+    return left.filter((part, index) => part !== right[index]).length === 1;
+  };
+  const covered = new Set<string>();
+  const used = new Set<string>();
+  for (const stray of extra) {
+    const targets = missing.filter(path => oneDirApart(stray, path));
+    if (targets.length !== 1) continue;
+    if (extra.filter(other => oneDirApart(other, targets[0]!)).length !== 1) continue;
+    covered.add(targets[0]!);
+    used.add(stray);
+  }
+  return { missing: missing.filter(path => !covered.has(path)), extra: extra.filter(path => !used.has(path)) };
+}
+
 /** `<id> — resolved|open — <why>`: the state is a whole word, then a separator and a reason. */
 const EARLIER_RE = /^`?([\w.-]+)`?\s*[—–:-]+\s*(resolved|open)(?:\s*[—–:]|\s+-+)\s*(\S[\s\S]*)$/i;
 
@@ -1319,6 +1389,8 @@ export function parseCommitVerdict(
   finalMessage: string | null,
   review: MarkerTarget & Pick<CommitReview, "files">,
   earlier: CommitFinding[] = [],
+  /** From `deletedFindingFiles`: earlier-finding files the range deleted. */
+  deletedFiles: ReadonlySet<string> = new Set(),
 ): CommitReviewOutcome {
   const message = (finalMessage ?? "").trim();
   if (message === "") {
@@ -1411,15 +1483,19 @@ export function parseCommitVerdict(
     if (typeof section === "string") return incomplete(`the earlier-findings section is ${section}`);
     const bullets = readBullets(section);
     if (bullets === "invalid") return incomplete("the earlier-findings section is not a list of finding IDs");
-    const byId = new Map(earlier.map(finding => [finding.id, finding]));
     const settled = new Set<string>();
     for (const bullet of bullets === "none" ? [] : bullets) {
       const match = EARLIER_RE.exec(bullet);
       if (match === null) return incomplete(`an earlier finding is not marked resolved or open: ${bullet.split("\n")[0]}`);
-      const finding = byId.get(match[1]!);
+      const finding = findEarlier(earlier, match[1]!);
       if (finding === undefined) return incomplete(`the earlier-findings section names unknown finding ${match[1]}`);
       if (settled.has(finding.id)) return incomplete(`earlier finding ${finding.id} is listed twice`);
-      if (match[2]!.toLowerCase() === "resolved" && !citesResolvedHeadLine(match[3]!, review.headSha)) {
+      const file = findingFile(finding);
+      if (
+        match[2]!.toLowerCase() === "resolved" &&
+        !citesResolvedHeadLine(match[3]!, review.headSha) &&
+        (file === null || !deletedFiles.has(file))
+      ) {
         return incomplete(`earlier finding ${finding.id} has no new-head line citation`, true);
       }
       settled.add(finding.id);
@@ -1461,7 +1537,7 @@ export function parseCommitVerdict(
     if (bullet === null) return incomplete("the reviewed-files section has a line that is not a path bullet");
     listed.add(bullet[1]!.trim().replace(/^`(.*)`$/, "$1"));
   }
-  const missing = review.files.filter(path => !listed.has(path));
+  const { missing, extra } = matchReviewedPaths(listed, review.files);
   if (missing.length > 0) {
     return {
       status: "incomplete",
@@ -1470,8 +1546,6 @@ export function parseCommitVerdict(
       repairable: false,
     };
   }
-  const expectedPaths = new Set(review.files);
-  const extra = [...listed].filter(path => !expectedPaths.has(path));
   if (extra.length > 0) {
     return incomplete(`the reviewed-files section lists paths outside the range: ${listPreview(extra)}`);
   }

@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { parseFindingBullet, uniqueFixClaims } from "./carry";
-import { hasBaselineEvidence, hasFixEvidence, snapshotFiles } from "./finding-evidence";
+import { hasBaselineEvidence, hasFixEvidence, snapshotFiles, snapshotTree } from "./finding-evidence";
 import { OFF_DIFF_FINDINGS_HEADING, PRE_EXISTING_FINDINGS_HEADING, decorateBody } from "./marker";
 import { summaryToPost } from "./verify";
 
@@ -44,4 +44,26 @@ it("rejects a moved-but-unfixed line and accepts changed code that prevents the 
   expect(await hasFixEvidence(read, head, moved, original)).toBe(false);
   expect(await hasFixEvidence(read, head, fixed, original)).toBe(true);
   expect(uniqueFixClaims([original], [fixed], [original])).toEqual([]);
+});
+
+it("reports a path absent only from a tree listing that was read and does not name it", async () => {
+  const trees: Record<string, unknown> = {
+    [head]: { tree: [{ path: "src", type: "tree", sha: "t1" }, { path: "README.md", type: "blob", sha: "b0" }] },
+    t1: { tree: [{ path: "kept.ts", type: "blob", sha: "b1" }] },
+  };
+  const request = vi.fn(async (_method: string, endpoint: string) => trees[endpoint.split("/").pop()!] ?? null);
+  const absent = snapshotTree({ request }, "acme/widgets");
+  expect(await absent(head, "src/gone.ts")).toBe(true);
+  expect(await absent(head, "lib/gone.ts")).toBe(true);
+  expect(await absent(head, "README.md/x.ts")).toBe(true);
+  expect(await absent(head, "src/kept.ts")).toBe(false);
+  expect(await absent(head, "src/../x.ts")).toBe(false);
+  expect(request).toHaveBeenCalledWith("GET", `repos/acme/widgets/git/trees/${head}`);
+
+  const truncated = snapshotTree({ request: async () => ({ truncated: true, tree: [] }) }, "acme/widgets");
+  expect(await truncated(head, "src/gone.ts")).toBe(false);
+  const failing = snapshotTree({ request: async () => { throw new Error("HTTP 404"); } }, "acme/widgets");
+  expect(await failing(head, "src/gone.ts")).toBe(false);
+  const unreadable = snapshotTree({ request: async () => [] }, "acme/widgets");
+  expect(await unreadable(head, "src/gone.ts")).toBe(false);
 });
