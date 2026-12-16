@@ -13,6 +13,7 @@ import {
   parseCommitVerdict,
   parseFinderCandidates,
   type CommitReview,
+  deletedFindingFiles,
   verifyCommitBaseline,
   verifyCommitBranch,
 } from "./commit-review";
@@ -177,6 +178,24 @@ describe("parseCommitVerdict", () => {
     expect(parseCommitVerdict(body, REVIEW)).toMatchObject({ status: "pass" });
   });
 
+  it("counts a listed path one directory off for the only changed path it can mean", () => {
+    const review = { ...REVIEW, files: ["shared/skills/qa/src/services/browser.ts", "src/a.ts"] };
+    const body = message({ files: ["shared/plugins/qa/src/services/browser.ts", "src/a.ts"] })
+      .replace(commitMarker(REVIEW, "pass"), commitMarker(review, "pass"));
+    expect(parseCommitVerdict(body, review).status).toBe("pass");
+  });
+
+  it.each([
+    ["a different basename", ["src/a.ts", "src/c.ts"], ["src/a.ts", "src/b.ts"]],
+    ["two directories off", ["src/a.ts", "lib/x/b.ts"], ["src/a.ts", "src/y/b.ts"]],
+    ["a stray that could mean two changed paths", ["x/a.ts", "z/b.ts"], ["src/b.ts", "lib/b.ts"]],
+    ["two strays for one changed path", ["src/a.ts", "x/b.ts", "y/b.ts"], ["src/a.ts", "src/b.ts"]],
+  ])("still refuses a mistyped reviewed path with %s", (_name, listed, files) => {
+    const review = { ...REVIEW, files };
+    const body = message({ files: listed }).replace(commitMarker(REVIEW, "pass"), commitMarker(review, "pass"));
+    expect(parseCommitVerdict(body, review)).toMatchObject({ status: "incomplete", detail: expect.stringContaining("did not cover") });
+  });
+
   it("names the changed paths the review did not list and does not trigger format repair", () => {
     expect(parseCommitVerdict(message({ files: ["src/a.ts"] }), REVIEW)).toMatchObject({
       status: "incomplete",
@@ -301,6 +320,48 @@ describe("parseCommitVerdict for a follow-up", () => {
     ], ["None."], false);
     expect(parseCommitVerdict(body, FOLLOW, EARLIER)).toMatchObject({
       status: "incomplete", detail: expect.stringContaining("has no new-head line citation"), repairable: false,
+    });
+  });
+
+  it("accepts a resolved finding without a head line when the range deleted its file", async () => {
+    const body = followUp("pass", [
+      "- commit_1.F1 — resolved — the fix deleted src/a.ts.",
+      `- commit_0.F2 — resolved — \`${FOLLOW.headSha}:src/b.ts:2\` checks the owner.`,
+    ], ["None."], false);
+    const asked: string[] = [];
+    const absent = async (sha: string, path: string) => { asked.push(`${sha}:${path}`); return path === "src/a.ts"; };
+    const deleted = await deletedFindingFiles(absent, FOLLOW, EARLIER);
+    expect(asked).toEqual([`${HEAD}:src/a.ts`]);
+    expect(parseCommitVerdict(body, FOLLOW, EARLIER, deleted).status).toBe("pass");
+    expect(parseCommitVerdict(body, FOLLOW, EARLIER, await deletedFindingFiles(async () => false, FOLLOW, EARLIER))).toMatchObject({
+      status: "incomplete", detail: expect.stringContaining("commit_1.F1 has no new-head line citation"),
+    });
+  });
+
+  it("does not excuse a finding whose deleted file is outside the reviewed range", async () => {
+    const body = followUp("pass", [
+      `- commit_1.F1 — resolved — \`${FOLLOW.headSha}:src/a.ts:3\` charges once.`,
+      "- commit_0.F2 — resolved — src/b.ts is gone.",
+    ], ["None."], false);
+    const deleted = await deletedFindingFiles(async () => true, FOLLOW, EARLIER);
+    expect([...deleted]).toEqual(["src/a.ts"]);
+    expect(parseCommitVerdict(body, FOLLOW, EARLIER, deleted)).toMatchObject({
+      status: "incomplete", detail: expect.stringContaining("commit_0.F2 has no new-head line citation"),
+    });
+  });
+
+  it("reads an earlier ID whose commit_ prefix is misspelled when its run token and number match one finding", () => {
+    const earlier = [
+      { ...EARLIER[0]!, id: "commit_cxacirw3mxm04kva.F1" },
+      { ...EARLIER[1]!, id: "commit_cxacirw3mxm04kva.F2" },
+    ];
+    const body = followUp("pass", ["- commn_cxacirw3mxm04kva.F1 — resolved — a", "- commit_cxacirw3mxm04kva.F2 — resolved — b"]);
+    expect(parseCommitVerdict(body, FOLLOW, earlier)).toMatchObject({ status: "pass", findings: [
+      { id: "commit_cxacirw3mxm04kva.F1", state: "resolved" }, { id: "commit_cxacirw3mxm04kva.F2", state: "resolved" },
+    ] });
+    const wrongToken = followUp("pass", ["- commit_cxacirw3mxm04kvb.F1 — resolved — a", "- commit_cxacirw3mxm04kva.F2 — resolved — b"]);
+    expect(parseCommitVerdict(wrongToken, FOLLOW, earlier)).toMatchObject({
+      status: "incomplete", detail: expect.stringContaining("unknown finding commit_cxacirw3mxm04kvb.F1"),
     });
   });
 

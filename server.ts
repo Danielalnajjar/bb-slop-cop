@@ -27,6 +27,7 @@ import {
   COMMIT_REVIEW_MAX_WAIT_SECONDS,
   commitPolicy,
   createCommitReviewStore,
+  deletedFindingFiles,
   FOLLOW_UP_MAX_FILE_RATIO,
   FOLLOW_UP_MAX_LINES,
   formatCommitReviewDuration,
@@ -72,7 +73,7 @@ import {
 } from "./lib/marker";
 import { collectClosedFindings, collectPriorComments, type ClosedFinding } from "./lib/prior";
 import { CARRIED_SUFFIX, collectCarriedFindings, findSection, summaryFindings, uniqueFixClaims, type CarriedFinding } from "./lib/carry";
-import { hasBaselineEvidence, hasFixEvidence, snapshotFiles } from "./lib/finding-evidence";
+import { hasBaselineEvidence, hasFixEvidence, snapshotFiles, snapshotTree } from "./lib/finding-evidence";
 import { markFixedComments } from "./lib/fixed-comments";
 import { resolveThreadSectionId } from "./lib/sections";
 import { expandHome, homeRelative } from "./lib/paths";
@@ -2882,11 +2883,15 @@ export default async function plugin(bb: BbPluginApi) {
       ? { status: "incomplete", detail: noVerdict, body: finalMessage }
       : review.priorReviewId !== null && prior === null
         ? { status: "incomplete", detail: `the earlier review ${review.priorReviewId} is gone`, body: finalMessage }
-        : await waitForWork(() => verifyCommitBaseline(
-            parseCommitVerdict(finalMessage, review, prior === null ? [] : openMustFix(prior)),
-            review,
-            snapshotFiles(gh, review.repo),
-          ));
+        : await waitForWork(async () => {
+            const earlier = prior === null ? [] : openMustFix(prior);
+            const deleted = await deletedFindingFiles(snapshotTree(gh, review.repo), review, earlier);
+            return verifyCommitBaseline(
+              parseCommitVerdict(finalMessage, review, earlier, deleted),
+              review,
+              snapshotFiles(gh, review.repo),
+            );
+          });
 
     if (
       review.repairAttempted &&
