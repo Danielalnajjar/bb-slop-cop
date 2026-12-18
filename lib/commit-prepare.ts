@@ -118,11 +118,11 @@ export async function prepareCommitReview(
 ): Promise<CommitPreparation> {
   const { sourcePath, head, base } = input;
   /** Exit 1 is an answer for `merge-base --is-ancestor` and a conflict for `merge-tree`. */
-  const runRaw = (args: string[], options: { allowExit1?: boolean; maxBuffer?: number; literalPathspecs?: boolean } = {}) =>
+  const runRaw = (args: string[], options: { allowExit1?: boolean; maxBuffer?: number; literalPathspecs?: boolean; timeoutMs?: number } = {}) =>
     new Promise<{ stdout: Buffer; exit1: boolean }>((resolve, reject) => {
       const prefix = options.literalPathspecs === true ? [...REVIEW_GIT_OPTIONS, "--literal-pathspecs"] : REVIEW_GIT_OPTIONS;
       execFile("git", [...prefix, "-C", sourcePath, ...args], {
-        encoding: "buffer", timeout: GIT_TIMEOUT_MS, maxBuffer: options.maxBuffer ?? MAX_LIST_BYTES, signal,
+        encoding: "buffer", timeout: options.timeoutMs ?? GIT_TIMEOUT_MS, maxBuffer: options.maxBuffer ?? MAX_LIST_BYTES, signal,
         env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
       }, (error, stdout, stderr) => {
         if (error && !(options.allowExit1 === true && error.code === 1)) {
@@ -281,6 +281,8 @@ export async function prepareCommitReview(
    */
   async function buildPrepack(targetFiles: string[], advisory: string | null): Promise<string> {
     const deadline = Date.now() + PREPACK_TIME_BUDGET_MS;
+    // Each git call gets what is left of the budget, so one slow call cannot overrun it.
+    const remaining = () => Math.max(1, deadline - Date.now());
     const codeFiles = targetFiles.filter(isPrepackCodeFile).slice(0, PREPACK_MAX_CODE_FILES);
     const lines: string[] = [
       "# SlopCop Review Pre-pack",
@@ -300,7 +302,7 @@ export async function prepareCommitReview(
       if (Date.now() >= deadline) break;
       let buf: Buffer;
       try {
-        ({ stdout: buf } = await runRaw(["show", `${head}:${file}`], { maxBuffer: PREPACK_MAX_FILE_BYTES }));
+        ({ stdout: buf } = await runRaw(["show", `${head}:${file}`], { maxBuffer: PREPACK_MAX_FILE_BYTES, timeoutMs: remaining() }));
       } catch (error) {
         signal.throwIfAborted();
         void error;
@@ -328,7 +330,7 @@ export async function prepareCommitReview(
       try {
         const res = await runRaw(
           ["grep", "-n", "-F", "-I", "--max-count=3", "-e", stem, head, "--"],
-          { allowExit1: true, maxBuffer: PREPACK_MAX_GREP_BYTES },
+          { allowExit1: true, maxBuffer: PREPACK_MAX_GREP_BYTES, timeoutMs: remaining() },
         );
         if (res.exit1) continue;
         stdout = res.stdout.toString("utf8");

@@ -319,6 +319,11 @@ export default async function plugin(bb: BbPluginApi) {
   const HOST_LAUNCH_CACHE_MAX = 64;
   const HOST_LAUNCH_CACHE_TTL_MS = 30_000;
   const HOST_LAUNCH_RPC_TIMEOUT_MS = 3_000;
+  // Host calls default to a 30-second deadline. Preparation runs git fetches
+  // and a pre-pack of up to 20 whole-tree greps, which a loaded review machine
+  // takes 15-25 seconds to finish.
+  const PREPARE_COMMIT_REVIEW_TIMEOUT_MS = 180_000;
+  const REVIEW_DELTA_TIMEOUT_MS = 60_000;
   const PROJECT_LAUNCH_ENV_CONFLICTS = new Set([
     "BB_CODEX_BRIDGE_APP_SERVER_COMMAND",
     "BB_CODEX_BRIDGE_APP_SERVER_ARGS",
@@ -698,11 +703,10 @@ export default async function plugin(bb: BbPluginApi) {
             if (!source?.path || !source.hostId) {
               scopeNote = formatIncrementalMiss("host_unavailable", "project has no default source on a host");
             } else {
-              const timeout = AbortSignal.timeout(60_000);
               const result = await reviewHost.call("reviewDelta", {
                 repo: rule.repo, sourcePath: source.path, prior: prior.headSha, priorBase: prior.baseSha,
                 base: baseRefOid, head: headSha,
-              }, { hostId: source.hostId, signal: watcherSignal ? AbortSignal.any([watcherSignal, timeout]) : timeout });
+              }, { hostId: source.hostId, signal: watcherSignal, timeoutMs: REVIEW_DELTA_TIMEOUT_MS });
               if (result.kind === "miss") scopeNote = formatIncrementalMiss(result.reason, result.detail);
               else delta = result;
             }
@@ -3059,7 +3063,6 @@ export default async function plugin(bb: BbPluginApi) {
     const source = await commitReviewSource(request);
     let prepared: CommitPreparation;
     try {
-      const timeout = AbortSignal.timeout(180_000);
       prepared = await reviewHost.call("prepareCommitReview", {
         repo: rule.repo, sourcePath: source.path, head: target.headSha, base: target.baseSha,
         prior: prior === null ? null : { head: prior.headSha, base: prior.baseSha },
@@ -3067,7 +3070,7 @@ export default async function plugin(bb: BbPluginApi) {
         maxFileRatio: FOLLOW_UP_MAX_FILE_RATIO,
         ...(useFinderVerifier ? { includePrepack: true } : {}),
         ...(useFinderVerifier && target.testGrowth !== undefined ? { testGrowth: target.testGrowth } : {}),
-      }, { hostId: source.hostId, signal: watcherSignal ? AbortSignal.any([watcherSignal, timeout]) : timeout });
+      }, { hostId: source.hostId, signal: watcherSignal, timeoutMs: PREPARE_COMMIT_REVIEW_TIMEOUT_MS });
     } catch (error) {
       watcherSignal?.throwIfAborted();
       throw new Error(`could not prepare the review on ${source.hostId}: ${error instanceof Error ? error.message : String(error)}`);

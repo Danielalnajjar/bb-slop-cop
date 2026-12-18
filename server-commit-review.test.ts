@@ -63,7 +63,7 @@ function verdict(
   ].join("\n");
 }
 
-type Prepare = (input: { prior: unknown }) => unknown;
+type Prepare = (input: { prior: unknown }, call: { timeoutMs?: number }) => unknown;
 const READY = { kind: "ready", files: FILES, patchBase64: PATCH, follow: null };
 
 async function setup(options: { tip?: string; prepare?: Prepare } = {}) {
@@ -75,7 +75,7 @@ async function setup(options: { tip?: string; prepare?: Prepare } = {}) {
     settings: { pollSeconds: 15 },
     experimental_callHostRpc: (call) => {
       if (call.method !== "prepareCommitReview") throw new Error(`unexpected host call ${call.method}`);
-      return prepare(call.input as { prior: unknown });
+      return prepare(call.input as { prior: unknown }, call);
     },
   });
   const { harness } = host;
@@ -514,6 +514,24 @@ describe("commit reviews", () => {
       expect(await t.start("other-key")).toMatchObject({ status: "running" });
       expect((await t.cli("cancel", first.id)).exitCode).toBe(0);
       expect(await t.start()).toMatchObject({ status: "running" });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("gives preparation longer than the 30-second default host deadline", async () => {
+    // The daemon fails a call at its timeoutMs, 30 seconds when none is given;
+    // a pre-pack on a loaded review machine takes 15-25 seconds plus fetches.
+    const t = await setup({ prepare: (_input, call) => new Promise((resolve, reject) => {
+      setTimeout(() => reject(new Error("host plugin call exceeded its deadline")), call.timeoutMs ?? 30_000);
+      setTimeout(() => resolve(READY), 45_000);
+    }) });
+    try {
+      const starting = t.cli(...t.startArgs(), "--json");
+      await vi.advanceTimersByTimeAsync(45_000);
+      const result = await starting;
+      expect(result.stderr ?? "").toBe("");
+      expect(JSON.parse(result.stdout ?? "")).toMatchObject({ status: "running", mode: "full" });
     } finally {
       await t.stop();
     }
