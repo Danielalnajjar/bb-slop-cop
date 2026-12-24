@@ -1,8 +1,10 @@
-// The GitHub CLI, invoked from the plugin backend.
+// The GitHub API client, invoked from the plugin backend.
 //
 // This is what makes verification independent of the agent: SlopCop reads PR
-// and comment state itself rather than trusting a transcript. Mirrors the
-// official github plugin's execFile approach.
+// and comment state itself rather than trusting a transcript. Uses direct HTTPS
+// fetch with a cached token from env or `gh auth token` to avoid spawning a
+// `gh` subprocess per poll, falling back to `gh` when token export is
+// unavailable (for example, `scripts/slopcop-gh-forward`).
 import { execFile, spawn } from "node:child_process";
 import type { PullRequest } from "./types";
 
@@ -49,6 +51,55 @@ export interface GhComment {
 }
 
 const MAX_BUFFER = 16 * 1024 * 1024;
+const BEARER_TOKEN = /^[A-Za-z0-9._~+/=-]+$/;
+
+function isPlainGh(ghPath: string): boolean {
+  const name = ghPath.trim().toLowerCase();
+  return name === "gh" || name === "gh.exe";
+}
+
+function githubHost(): { host: string; baseUrl: string; isDefault: boolean } {
+  const raw = (process.env.GH_HOST ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  const host = raw.split("/")[0]?.trim() ?? "";
+  if (!host || host.toLowerCase() === "github.com" || host.toLowerCase() === "api.github.com") {
+    return { host: "github.com", baseUrl: "https://api.github.com/", isDefault: true };
+  }
+  return { host, baseUrl: `https://${host}/api/v3/`, isDefault: false };
+}
+
+function readEnvToken(isDefaultHost: boolean): string | null {
+  const raw = (
+    isDefaultHost
+      ? process.env.GH_TOKEN || process.env.GITHUB_TOKEN
+      : process.env.GH_ENTERPRISE_TOKEN ||
+        process.env.GITHUB_ENTERPRISE_TOKEN ||
+        process.env.GH_TOKEN ||
+        process.env.GITHUB_TOKEN
+  )?.trim();
+  return raw && BEARER_TOKEN.test(raw) ? raw : null;
+}
+
+function httpError(
+  method: string,
+  endpoint: string,
+  status: number,
+  statusText: string,
+  rawBody: string,
+): GhError {
+  let detail = "";
+  const trimmed = rawBody.trim();
+  if (trimmed.length > 0) {
+    try {
+      const message = asRecord(JSON.parse(trimmed)).message;
+      detail = typeof message === "string" && message.trim().length > 0 ? message.trim() : trimmed;
+    } catch {
+      detail = trimmed;
+    }
+  }
+  const head = statusText ? `HTTP ${status} ${statusText}` : `HTTP ${status}`;
+  const stderr = detail ? `${head}: ${detail}` : head;
+  return new GhError(`gh api ${method} ${endpoint} failed: ${stderr}`, stderr);
+}
 
 function failFrom(
   args: string[],
@@ -211,8 +262,121 @@ export function toPullRequest(raw: unknown): PullRequest {
 }
 
 export function createGhClient(ghPath: string, timeoutMs = 30_000): GhClient {
-  // Project in gh, before execFile buffers stdout: a page of diff_hunk or
-  // file patch fields can itself exceed the output guard.
+  // Token state lives per client instance. Custom wrappers (e.g. bot signers)
+  // must never be bypassed by an operator GH_TOKEN/GITHUB_TOKEN in the environment.
+  let tokenMode: "unknown" | "fetch" | "subprocess" = "unknown";
+  let cachedToken: string | null = null;
+  let tokenSource: "env" | "cli" | null = null;
+  let inFlightToken: Promise<string | null> | null = null;
+
+  const resolveToken = (failedToken?: string): Promise<string | null> => {
+    if (tokenMode === "subprocess") return Promise.resolve(null);
+    if (cachedToken !== null && cachedToken !== failedToken) {
+      return Promise.resolve(cachedToken);
+    }
+    if (failedToken !== undefined && tokenSource === "env") {
+      return Promise.resolve(null);
+    }
+    if (inFlightToken !== null) return inFlightToken;
+
+    const load = (async (): Promise<string | null> => {
+      const { host, isDefault } = githubHost();
+      if (isPlainGh(ghPath)) {
+        const envToken = readEnvToken(isDefault);
+        if (envToken !== null) {
+          if (failedToken !== undefined && envToken === failedToken) return null;
+          cachedToken = envToken;
+          tokenSource = "env";
+          tokenMode = "fetch";
+          return envToken;
+        }
+      }
+
+      const args = isDefault ? ["auth", "token"] : ["auth", "token", "--hostname", host];
+      let raw: string;
+      try {
+        raw = await run(ghPath, args, timeoutMs);
+      } catch {
+        if (failedToken === undefined) tokenMode = "subprocess";
+        return null;
+      }
+      const token = raw.trim();
+      if (!BEARER_TOKEN.test(token)) {
+        if (failedToken === undefined) tokenMode = "subprocess";
+        return null;
+      }
+      if (failedToken !== undefined && token === failedToken) return null;
+      cachedToken = token;
+      tokenSource = "cli";
+      tokenMode = "fetch";
+      return token;
+    })().finally(() => {
+      inFlightToken = null;
+    });
+
+    inFlightToken = load;
+    return load;
+  };
+
+  const fetchJson = async (
+    method: string,
+    endpoint: string,
+    body: unknown,
+    token: string,
+    retried = false,
+  ): Promise<unknown> => {
+    const { baseUrl } = githubHost();
+    const url = new URL(endpoint.replace(/^\/+/, ""), baseUrl);
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "bb-plugin-slopcop",
+    };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      const detail = error instanceof Error
+        ? error.name === "TimeoutError" ? "timed out" : error.message
+        : String(error);
+      throw new GhError(`gh api ${method} ${endpoint} failed: ${detail}`, detail);
+    }
+
+    if (response.status === 401 && !retried && tokenSource === "cli") {
+      const refreshed = await resolveToken(token);
+      if (refreshed !== null) {
+        await response.body?.cancel().catch(() => undefined);
+        return fetchJson(method, endpoint, body, refreshed, true);
+      }
+    }
+
+    if (response.status === 204) return null;
+    let rawBody: string;
+    try {
+      rawBody = await response.text();
+    } catch (error) {
+      const detail = error instanceof Error
+        ? error.name === "TimeoutError" ? "timed out" : error.message
+        : String(error);
+      throw new GhError(`gh api ${method} ${endpoint} failed: ${detail}`, detail);
+    }
+    if (!response.ok) {
+      throw httpError(method, endpoint, response.status, response.statusText, rawBody);
+    }
+    const trimmed = rawBody.trim();
+    return trimmed.length === 0 ? null : JSON.parse(trimmed);
+  };
+
+  // Project in gh on subprocess fallback, before execFile buffers stdout: a
+  // page of diff_hunk or file patch fields can itself exceed the output guard.
   const commentProjection = "map({id, body, html_url, in_reply_to_id, pull_request_url, user: {login: .user.login}, path, line, original_line, submitted_at, created_at})";
   const pullRequestProjection = `map({
     number, title, draft, user: {login: .user.login}, author_association,
@@ -220,40 +384,43 @@ export function createGhClient(ghPath: string, timeoutMs = 30_000): GhClient {
     base: {ref: .base.ref, repo: {full_name: .base.repo.full_name}},
     labels: [.labels[]? | {name}], updated_at
   })`;
-  const apiRows = async (endpoint: string, projection: string): Promise<unknown[]> => {
-    const rows: unknown[] = [];
+  const apiRows = async <T>(
+    endpoint: string,
+    projection: string,
+    mapRow: (raw: unknown) => T,
+  ): Promise<T[]> => {
+    const rows: T[] = [];
     const separator = endpoint.includes("?") ? "&" : "?";
     for (let page = 1; ; page++) {
-      const stdout = await run(
-        ghPath,
-        ["api", `${endpoint}${separator}per_page=100&page=${page}`, "--jq", projection],
-        timeoutMs,
-      );
-      const parsed: unknown = JSON.parse(stdout);
+      const pageEndpoint = `${endpoint}${separator}per_page=100&page=${page}`;
+      const token = await resolveToken();
+      const parsed: unknown = token !== null
+        ? await fetchJson("GET", pageEndpoint, undefined, token)
+        : JSON.parse(await run(ghPath, ["api", pageEndpoint, "--jq", projection], timeoutMs));
       if (!Array.isArray(parsed)) return rows;
-      rows.push(...parsed);
+      for (const item of parsed) rows.push(mapRow(item));
       if (parsed.length < 100) return rows;
     }
   };
-  const api = async (endpoint: string): Promise<GhComment[]> =>
-    (await apiRows(endpoint, commentProjection)).map(toComment);
+  const api = (endpoint: string): Promise<GhComment[]> =>
+    apiRows(endpoint, commentProjection, toComment);
 
   return {
-    async listOpenPullRequests(repo) {
-      const rows = await apiRows(
+    listOpenPullRequests(repo) {
+      return apiRows(
         `repos/${repo}/pulls?state=open`,
         pullRequestProjection,
+        toPullRequest,
       );
-      return rows.map(toPullRequest);
     },
 
     async getPullRequest(repo, number) {
-      const stdout = await run(
-        ghPath,
-        ["api", `repos/${repo}/pulls/${number}`],
-        timeoutMs,
-      );
-      return toPullRequest(JSON.parse(stdout));
+      const endpoint = `repos/${repo}/pulls/${number}`;
+      const token = await resolveToken();
+      const parsed = token !== null
+        ? await fetchJson("GET", endpoint, undefined, token)
+        : JSON.parse(await run(ghPath, ["api", endpoint], timeoutMs));
+      return toPullRequest(parsed);
     },
 
     async resolveMergeBase(repo, baseRef, headSha) {
@@ -261,26 +428,32 @@ export function createGhClient(ghPath: string, timeoutMs = 30_000): GhClient {
         throw new Error("review base capture requires a base ref and head SHA");
       }
       // The base can be a branch for a full review or a pinned prior review SHA.
-      const baseRefOid = (await run(
-        ghPath,
-        ["api", `repos/${repo}/compare/${encodeURIComponent(baseRef)}...${encodeURIComponent(headSha)}`,
-          "--jq", ".merge_base_commit.sha // empty"],
-        timeoutMs,
-      )).trim();
+      const endpoint = `repos/${repo}/compare/${encodeURIComponent(baseRef)}...${encodeURIComponent(headSha)}`;
+      const token = await resolveToken();
+      let baseRefOid: string;
+      if (token !== null) {
+        const parsed = await fetchJson("GET", endpoint, undefined, token);
+        const sha = asRecord(asRecord(parsed).merge_base_commit).sha;
+        baseRefOid = typeof sha === "string" ? sha.trim() : "";
+      } else {
+        baseRefOid = (await run(
+          ghPath,
+          ["api", endpoint, "--jq", ".merge_base_commit.sha // empty"],
+          timeoutMs,
+        )).trim();
+      }
       if (!/^[a-f0-9]{40}$/i.test(baseRefOid)) {
         throw new Error("GitHub compare did not return a valid review merge base SHA");
       }
       return baseRefOid;
     },
 
-    async listFiles(repo, number) {
-      const rows = await apiRows(
+    listFiles(repo, number) {
+      return apiRows(
         `repos/${repo}/pulls/${number}/files`,
         "map({filename})",
+        (row) => ({ path: String(asRecord(row).filename ?? "") }),
       );
-      return rows.map((row) => ({
-        path: String(asRecord(row).filename ?? ""),
-      }));
     },
 
     listIssueComments: (repo, number) =>
@@ -291,6 +464,12 @@ export function createGhClient(ghPath: string, timeoutMs = 30_000): GhClient {
 
     async authenticatedLogin() {
       try {
+        const token = await resolveToken();
+        if (token !== null) {
+          const parsed = await fetchJson("GET", "user", undefined, token);
+          const login = asRecord(parsed).login;
+          return typeof login === "string" && login.trim().length > 0 ? login.trim() : null;
+        }
         const stdout = await run(
           ghPath,
           ["api", "user", "--jq", ".login"],
@@ -313,6 +492,10 @@ export function createGhClient(ghPath: string, timeoutMs = 30_000): GhClient {
     },
 
     async request(method, endpoint, body) {
+      const token = await resolveToken();
+      if (token !== null) {
+        return fetchJson(method, endpoint, body, token);
+      }
       const args = ["api", "--method", method, endpoint];
       const stdout =
         body === undefined
