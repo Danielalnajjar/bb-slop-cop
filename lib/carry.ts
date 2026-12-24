@@ -50,14 +50,16 @@ export function hasNonBlockingBaselineEvidence(text: string, base: string | null
 const BARE_LINE = /`[^`\r\n]*[./][^`\r\n]*:[1-9]\d*(?:[-–][1-9]\d*)?`/;
 
 /**
- * A resolved earlier finding cites the new head when one backtick is
- * `sha:path:line` (or a line span), or when the bullet names that exact head
- * and separately cites a `path:line`. A path line with no head SHA is not enough.
+ * A resolved earlier finding cites the new head when it has one
+ * `sha:path:line` (or a line span), or when the bullet names that head and
+ * separately cites a `path:line`. The head may be shortened to 7 or more of
+ * its first digits. A path line with no head SHA is not enough.
  */
 export function citesResolvedHeadLine(text: string, sha: string): boolean {
-  if (citesLineAt(text, sha)) return true;
-  if (!new RegExp(`(?:^|[^0-9a-f])${sha}(?:[^0-9a-f]|$)`).test(text)) return false;
-  return BARE_LINE.test(text);
+  const full = text.replace(/(?<![0-9a-z])[0-9a-f]{7,39}(?![0-9a-z])/g, id => sha.startsWith(id) ? sha : id);
+  if (citesLineAt(full, sha)) return true;
+  if (!new RegExp(`(?:^|[^0-9a-f])${sha}(?:[^0-9a-f]|$)`).test(full)) return false;
+  return BARE_LINE.test(full) || new RegExp(`${sha}:[^\\s\`:]+:[1-9]\\d*`).test(full);
 }
 
 function isPreExistingAbsence(title: string, text: string): boolean {

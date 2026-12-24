@@ -154,10 +154,11 @@ describe("parseCommitVerdict", () => {
     ["bold Review incomplete in preamble (probe D)", message({ preface: "**Review incomplete:** could not read src/b.ts" }), "conflicting verdict", false],
     ["quoted Review incomplete in preamble (probe M)", message({ preface: "> Review incomplete: could not read src/b.ts" }), "conflicting verdict", false],
     ["fenced must-fix bullet under Must-fix section on pass (probe C)", message({ mustFix: ["```", "- `src/a.ts:3` — **Charge once.** Double charge.", "```"] }), "bullets or only 'None.'", false],
-    ["a bullet list smuggled in the preamble (probe L)", message().replace("## Must-fix findings", "- `src/a.ts:1` — **Bug.** Fix it.\n\n## Must-fix findings"), "bullet list in preamble", false],
-    ["an overly long preamble before the verdict line", message({ preface: "x".repeat(601) }), "long text in preamble", false],
-    ["an overly many-lined preamble before the first section", message({ preface: "line 1\nline 2\nline 3\nline 4" }), "long text in preamble", false],
-    ["combined pre-verdict and inter-section preambles totaling 6 lines (probe E)", message({ preface: "l1\nl2\nl3" }).replace("## Must-fix findings", "l4\nl5\nl6\n\n## Must-fix findings"), "long text in preamble", false],
+    ["a bullet list smuggled in the preamble (probe L)", message().replace("## Must-fix findings", "- `src/a.ts:1` — **Bug.** Fix it.\n\n## Must-fix findings"), "finding bullet in preamble", false],
+    ["a pass whose preamble says the review is partial", message().replace("## Must-fix findings", "This review is not a full-range review.\n\n## Must-fix findings"), "review is incomplete", false],
+    ["a pass whose preamble names a path it did not read", message({ preface: "I did not read src/b.ts." }), "review is incomplete", false],
+    ["a blocker beside an unrelated negation", message({ preface: "There is no doubt this is a blocker." }), "conflicting verdict", false],
+    ["a blocker followed by a negation", message({ preface: "This is a must-fix because the check does not run." }), "conflicting verdict", false],
     ["an unclosed code fence", message({ notes: ["- `src/a.ts:1` — **Example.** Like this:", "  ```"] }), "an unclosed code fence", false],
     ["prose in the notes", message({ notes: ["Looks fine overall."] }), "notes", true],
     ["two markers", message({ notes: [commitMarker(REVIEW, "pass")] }), "found 2", false],
@@ -172,6 +173,13 @@ describe("parseCommitVerdict", () => {
 
   it.each([
     ["harmless text before the verdict line", message({ preface: "Here is my review." })],
+    ["a sentence that mentions writing the verdict", message({ preface: "Checks are done. Writing the SlopCop verdict now." })],
+    ["a ruled-out candidate explained at length", message().replace("## Must-fix findings", `Input checks passed. The one candidate does not meet the must-fix bar. ${"It has a caller. ".repeat(60)}
+
+- The comment at \`src/a.ts:3\` names the caller.
+- **Second path (\`src/b.ts:4\`):** the same caller covers it.
+
+## Must-fix findings`)],
     ["review-type summary between verdict and first section", message().replace("## Must-fix findings", "Restraint review: no adversarial categories touched.\n\n## Must-fix findings")],
     ["bold and leading spaces around the verdict line", `\n  **SlopCop commit verdict: pass**  \n\n${message().split("\n").slice(2).join("\n")}`],
   ])("tolerates %s", (_name, body) => {
@@ -300,6 +308,24 @@ describe("parseCommitVerdict for a follow-up", () => {
       `- commit_0.F2 — resolved — \`${FOLLOW.headSha}:src/b.ts:2\` checks the owner.`,
     ], ["None."], false);
     expect(parseCommitVerdict(body, FOLLOW, EARLIER).status).toBe("pass");
+  });
+
+  it.each([
+    ["in backticks", (id: string) => `\`${id}:src/a.ts:17\``],
+    ["without backticks", (id: string) => `(${id}:src/a.ts:17, 21)`],
+    ["apart from its path line", (id: string) => `\`src/a.ts:17\` at ${id}`],
+  ])("accepts a short new-head ID %s and refuses another commit's", (_name, cite) => {
+    const head = "0123456789".repeat(4);
+    const review = { ...FOLLOW, headSha: head };
+    const outcome = (id: string) => parseCommitVerdict(
+      followUp("pass", [`- commit_1.F1 — resolved — ${cite(id)} charges once.`], ["None."], false)
+        .replace(commitMarker(FOLLOW, "pass"), commitMarker(review, "pass")),
+      review, [EARLIER[0]!],
+    ).status;
+    expect(outcome(head.slice(0, 9))).toBe("pass");
+    expect(outcome(head)).toBe("pass");
+    expect(outcome("012345678f")).toBe("incomplete");
+    expect(outcome(head.slice(0, 6))).toBe("incomplete");
   });
 
   it("still refuses a resolved finding that cites a path line without the new head", () => {
