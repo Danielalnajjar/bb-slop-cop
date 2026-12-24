@@ -199,6 +199,9 @@ export const MIGRATIONS: string[] = [
   `ALTER TABLE commit_reviews ADD COLUMN stage TEXT NOT NULL DEFAULT 'single'`,
   `ALTER TABLE commit_reviews ADD COLUMN finder_candidates TEXT`,
   `ALTER TABLE commit_reviews ADD COLUMN stage_started_at INTEGER`,
+  `CREATE INDEX IF NOT EXISTS idx_runs_unfinished ON runs(finished_at, status) WHERE finished_at IS NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_review_provisioning_active ON review_provisioning(run_id) WHERE waiting_options IS NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_commit_reviews_running ON commit_reviews(status) WHERE status = 'running'`,
 ];
 
 type Row = Record<string, unknown>;
@@ -694,10 +697,11 @@ export function createStore(db: Database) {
       const rows = db
         .prepare(
           `SELECT * FROM runs
-           WHERE (finished_at IS NULL AND status != 'waiting')
-             OR EXISTS (
-               SELECT 1 FROM review_provisioning WHERE run_id = runs.id AND waiting_options IS NULL
-             )
+           WHERE id IN (
+             SELECT id FROM runs WHERE finished_at IS NULL AND status != 'waiting'
+             UNION
+             SELECT run_id FROM review_provisioning WHERE waiting_options IS NULL
+           )
            ORDER BY started_at`,
         )
         .all();
@@ -706,9 +710,10 @@ export function createStore(db: Database) {
 
     listReviewCleanupRuns(): Run[] {
       return (db.prepare(
-        `SELECT * FROM runs WHERE finished_at IS NULL AND (
-           status IN ('skipped', 'no_pr_changes') OR (status = 'cancelled' AND (detail LIKE ? OR detail = ?))
-         )`,
+        `SELECT * FROM runs
+         WHERE finished_at IS NULL
+           AND status IN ('skipped', 'no_pr_changes', 'cancelled')
+           AND (status != 'cancelled' OR detail LIKE ? OR detail = ?)`,
       ).all(`${SUPERSEDED_DETAIL}%`, WAITING_CANCELLED_DETAIL) as Row[]).map(rowToRun);
     },
 

@@ -42,11 +42,12 @@ function makeReviewRun(overrides: Partial<Run> = {}): Run {
 function stubGhLogin(): void {
   vi.mocked(execFile).mockImplementation(((
     _file: string,
-    _args: string[],
+    args: string[],
     _options: unknown,
     callback: (error: Error | null, stdout: string, stderr: string) => void,
   ) => {
-    callback(null, "test-user", "");
+    if (args[0] === "auth") callback(new Error("no token"), "", "no token");
+    else callback(null, "test-user", "");
     return undefined as never;
   }) as unknown as typeof execFile);
 }
@@ -1165,7 +1166,7 @@ describe("watcher shutdown", () => {
         if (blockCheck) releaseCheck = respond;
         else respond();
       } else {
-        if (!args.includes("user")) verificationReads++;
+        if (!args.includes("user") && args[0] !== "auth") verificationReads++;
         callback(null, args.includes("user") ? "test-user" : "[]", "");
       }
       return undefined as never;

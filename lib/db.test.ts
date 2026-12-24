@@ -72,3 +72,67 @@ it("resumes reviews queued before review bases were recorded without their cache
     finishedAt: 5,
   });
 });
+
+it("uses partial indexes for hot-poll run, provisioning, and commit-review queries", () => {
+  const db = new Database(":memory:");
+  for (const sql of MIGRATIONS) db.exec(sql);
+  // Idempotent re-application of the appended index migrations.
+  for (const sql of MIGRATIONS.slice(-3)) db.exec(sql);
+
+  const insertRun = db.prepare(
+    `INSERT INTO runs (id, rule_id, rule_name, repo, pr_number, head_sha, status, mode, detail, started_at, finished_at)
+     VALUES (?, 'rule_1', 'rule', 'acme/widgets', 1, 'abc', ?, 'live', ?, ?, ?)`,
+  );
+  db.transaction(() => {
+    for (let i = 0; i < 500; i++) insertRun.run(`done_${i}`, "commented", null, i, i + 1);
+    insertRun.run("active_1", "reviewing", null, 501, null);
+    insertRun.run("waiting_active", "waiting", null, 502, null);
+    insertRun.run("waiting_queued", "waiting", null, 503, null);
+    insertRun.run("cleanup_skip", "skipped", null, 504, null);
+    insertRun.run("cleanup_cancel", "cancelled", "superseded by newer head def", 505, null);
+    insertRun.run("not_cleanup_cancel", "cancelled", "manual", 506, null);
+    db.prepare(`INSERT INTO review_provisioning (run_id, host_id, waiting_options) VALUES ('waiting_active', 'h1', NULL)`).run();
+    db.prepare(`INSERT INTO review_provisioning (run_id, host_id, waiting_options) VALUES ('waiting_queued', 'h1', '{}')`).run();
+    db.prepare(`INSERT INTO review_provisioning (run_id, host_id, waiting_options) VALUES ('done_0', 'h1', NULL)`).run();
+  })();
+
+  const store = createStore(db as never);
+  expect(store.listUnfinishedRuns().map((r) => r.id)).toEqual([
+    "done_0",
+    "active_1",
+    "waiting_active",
+    "cleanup_skip",
+    "cleanup_cancel",
+    "not_cleanup_cancel",
+  ]);
+  expect(store.listReviewCleanupRuns().map((r) => r.id).sort()).toEqual([
+    "cleanup_cancel",
+    "cleanup_skip",
+  ]);
+
+  const plans: { sql: string; params?: unknown[] }[] = [];
+  const storeWithExplain = createStore({
+    transaction: db.transaction.bind(db),
+    prepare(sql: string) {
+      plans.push({ sql });
+      return db.prepare(sql);
+    },
+  } as never);
+  storeWithExplain.listUnfinishedRuns();
+  storeWithExplain.listReviewCleanupRuns();
+  const explain = (sql: string, params: unknown[] = []) =>
+    (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as { detail: string }[])
+      .map((row) => row.detail);
+
+  const unfinishedPlan = explain(plans[0]!.sql);
+  expect(unfinishedPlan.some((d) => d.includes("idx_runs_unfinished"))).toBe(true);
+  expect(unfinishedPlan.some((d) => d.includes("idx_review_provisioning_active"))).toBe(true);
+  expect(unfinishedPlan.some((d) => d === "SCAN runs")).toBe(false);
+
+  const cleanupPlan = explain(plans[1]!.sql, ["superseded by newer head %", "cancelled by operator while waiting"]);
+  expect(cleanupPlan.some((d) => d.includes("idx_runs_unfinished"))).toBe(true);
+  expect(cleanupPlan.some((d) => d === "SCAN runs")).toBe(false);
+
+  const commitRunningPlan = explain(`SELECT * FROM commit_reviews WHERE status = 'running'`);
+  expect(commitRunningPlan.some((d) => d.includes("idx_commit_reviews_running"))).toBe(true);
+});
