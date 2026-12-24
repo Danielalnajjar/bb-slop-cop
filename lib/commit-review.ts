@@ -1089,27 +1089,40 @@ interface Section {
 
 const FENCE_RE = /^\s*(```|~~~)/;
 const HEADING_RE = /^\s{0,3}#{1,6}(\s|$)/;
-const PREAMBLE_SMUGGLE_RE = /(?:<!--|-->|\b(?:verdict|must[- ]fix|must\s+be\s+fixed|findings?|block(?:ing|ers?)|critical\s+bug|slopcop\s+commit|review\s+incomplete)\b)/i;
+const PREAMBLE_VERDICT_RE = /<!--|-->|\b(?:slopcop\s+commit|review\s+incomplete)\b|\bverdict\b[*_]*\s*(?:is\b|was\b|[:=–—-])/i;
+const PREAMBLE_GAP_RE = new RegExp([
+  String.raw`\b(?:not|isn't|wasn't)\s+(?:an?\s+)?(?:full|complete)\b`,
+  String.raw`\b(?:I|we|review|verdict|and|but)\s+(?:(?:do|does|did|have|has)(?:\s+not|n't)|cannot|can't)\s+(?:\w+\s+)?(?:read|review(?:ed)?|cover(?:ed)?|inspect(?:ed)?|open(?:ed)?|finish(?:ed)?)\b`,
+  String.raw`\b(?:could(?:\s+not|n't)|unable\s+to)\s+(?:\w+\s+)?(?:read|review|cover|inspect|open|finish)\b`,
+  String.raw`\b(?:(?:is|are|was|were)n't|not)\s+(?:\w+\s+)?(?:reviewed|covered|inspected)\b`,
+  String.raw`\bunre(?:ad|viewed)\b`,
+  String.raw`\bpartial(?:ly)?\s+(?:read|review(?:ed)?|cover(?:age|ed)?)\b`,
+].join("|"), "i");
+const PREAMBLE_BLOCKER = String.raw`(?:must[- ]fix|must\s+be\s+fixed|block(?:ing|ers?)|critical\s+bug)\b`;
+const PREAMBLE_BLOCKER_RE = new RegExp(String.raw`\b${PREAMBLE_BLOCKER}`, "i");
+const PREAMBLE_NO_BLOCKER_RE = new RegExp(
+  String.raw`\b(?:no|not|none|never|cannot|without|below|fails?|failed|\w+n't)(?:\s+(?!(?:is|are|was|were)\b)[\w-]+){0,5}?\s+${PREAMBLE_BLOCKER}`, "gi",
+);
+const FINDING_BULLET_RE = /^`[^`]+`\s*[–—-]/;
 
 function stripVerdictEmphasis(line: string): string {
   return line.trim().replace(/^(?:\*\*|__)(.*)(?:\*\*|__)$/, "$1").trim();
 }
 
-function validateHarmlessPreamble(lines: string[]): string | null {
-  let nonEmptyLines = 0;
-  let nonEmptyChars = 0;
+/**
+ * Text around the verdict line is accepted at any length. It is refused when it
+ * leaves the result unclear: another verdict, a finding outside its section, a
+ * part of the change that was not reviewed, or a blocker named beside a pass.
+ */
+function validateHarmlessPreamble(lines: string[], verdict: CommitVerdict): string | null {
   for (const line of lines) {
     if (FENCE_RE.test(line)) return "code fence in preamble";
     if (HEADING_RE.test(line)) return `unexpected heading '${line.trim()}'`;
-    if (BULLET_RE.test(line)) return "bullet list in preamble";
-    if (PREAMBLE_SMUGGLE_RE.test(line)) return "conflicting verdict or comment in preamble";
-    const trimmed = line.trim();
-    if (trimmed !== "") {
-      nonEmptyLines += 1;
-      nonEmptyChars += trimmed.length;
-      if (nonEmptyLines > 3 || nonEmptyChars > 600) {
-        return "long text in preamble";
-      }
+    if (FINDING_BULLET_RE.test(BULLET_RE.exec(line)?.[1]?.trim() ?? "")) return "finding bullet in preamble";
+    if (PREAMBLE_VERDICT_RE.test(line)) return "conflicting verdict or comment in preamble";
+    if (PREAMBLE_GAP_RE.test(line)) return "preamble says the review is incomplete";
+    if (verdict === "pass" && PREAMBLE_BLOCKER_RE.test(line.replace(PREAMBLE_NO_BLOCKER_RE, ""))) {
+      return "conflicting verdict or comment in preamble";
     }
   }
   return null;
@@ -1251,7 +1264,7 @@ function checkRepairEligibility(
   }
   const hasMustFixContent = mustFixNonNone.length > 0;
   if (markerVerdict === "pass") {
-    if (validateHarmlessPreamble(preambleLines) !== null) return null;
+    if (validateHarmlessPreamble(preambleLines, "pass") !== null) return null;
     if (unexpectedHeadings > 0 || mustFixSections !== 1) return null;
     if (hasMustFixContent || anyEarlierOpen) return null;
     if (earlier.some(finding => !resolvedEarlierIds.has(finding.id))) return null;
@@ -1271,9 +1284,6 @@ function sections(lines: string[], allowed: readonly string[]): Section[] | stri
   const names = new Set(allowed.map(heading => heading.toLowerCase()));
   let fenced = false;
   const firstHeading = lines.findIndex(line => !FENCE_RE.test(line) && HEADING_RE.test(line));
-  const beforeSections = firstHeading === -1 ? lines : lines.slice(0, firstHeading);
-  const preambleError = validateHarmlessPreamble(beforeSections);
-  if (preambleError !== null) return preambleError;
   if (firstHeading === -1) return out;
   for (const line of lines.slice(firstHeading)) {
     const fence = FENCE_RE.test(line);
@@ -1464,7 +1474,7 @@ export function parseCommitVerdict(
     ...lines.slice(0, verdictIndex),
     ...lines.slice(verdictIndex + 1, firstSectionIndex),
   ];
-  const preambleError = validateHarmlessPreamble(combinedPreamble);
+  const preambleError = validateHarmlessPreamble(combinedPreamble, verdict);
   if (preambleError !== null) return incomplete(preambleError);
   const stated = stripVerdictEmphasis(lines[verdictIndex]!).slice(VERDICT_LINE_PREFIX.length).trim().toLowerCase();
   if (stated !== verdict) return incomplete(`the verdict line says '${stated}' but the marker says '${verdict}'`, true);
