@@ -17,6 +17,7 @@ import type { Database } from "./db";
 import { COMMIT_DIFF_OPTIONS, REVIEW_GIT_OPTIONS } from "./review-delta";
 import { baselineAttributionInstructions, hasBaselineEvidence, type AbsentAt, type ReadSnapshotFile } from "./finding-evidence";
 import { citesResolvedHeadLine, isUncitedPreExistingNote, parseFindingBullet } from "./carry";
+import { isFenceClose, matchFenceOpen, type FenceState } from "./marker";
 import { incompleteReviewReason } from "./verify";
 import type { GhClient } from "./gh";
 import type { Rule } from "./types";
@@ -1087,7 +1088,6 @@ interface Section {
   lines: string[];
 }
 
-const FENCE_RE = /^\s*(```|~~~)/;
 const HEADING_RE = /^\s{0,3}#{1,6}(\s|$)/;
 const PREAMBLE_VERDICT_RE = /<!--|-->|\b(?:slopcop\s+commit|review\s+incomplete)\b|\bverdict\b[*_]*\s*(?:is\b|was\b|[:=–—-])/i;
 const PREAMBLE_GAP_RE = new RegExp([
@@ -1116,7 +1116,7 @@ function stripVerdictEmphasis(line: string): string {
  */
 function validateHarmlessPreamble(lines: string[], verdict: CommitVerdict): string | null {
   for (const line of lines) {
-    if (FENCE_RE.test(line)) return "code fence in preamble";
+    if (matchFenceOpen(line.trim()) !== null) return "code fence in preamble";
     if (HEADING_RE.test(line)) return `unexpected heading '${line.trim()}'`;
     if (FINDING_BULLET_RE.test(BULLET_RE.exec(line)?.[1]?.trim() ?? "")) return "finding bullet in preamble";
     if (PREAMBLE_VERDICT_RE.test(line)) return "conflicting verdict or comment in preamble";
@@ -1166,7 +1166,7 @@ function checkRepairEligibility(
   if (message.split("slopcop-commit:").length - 1 !== 1) return null;
   let markerVerdict: CommitVerdict | null = null;
   let markerCount = 0;
-  let fenced = false;
+  let fence: FenceState | null = null;
   let verdictLineValue: string | null = null;
   let verdictLineCount = 0;
   let currentHeading: string | null = null;
@@ -1185,17 +1185,19 @@ function checkRepairEligibility(
   ]);
 
   for (const line of lines) {
-    const isFence = FENCE_RE.test(line);
-    if (isFence) {
-      if (currentHeading === null && !fenced) preambleLines.push(line);
-      else if (currentHeading === MUST_FIX_HEADING.toLowerCase()) mustFixNonNone.push(line.trim());
-      fenced = !fenced;
+    const trimmed = line.trim();
+    if (fence !== null) {
+      if (currentHeading === MUST_FIX_HEADING.toLowerCase() && trimmed !== "") {
+        mustFixNonNone.push(trimmed);
+      }
+      if (isFenceClose(trimmed, fence)) fence = null;
       continue;
     }
-    if (fenced) {
-      if (currentHeading === MUST_FIX_HEADING.toLowerCase() && line.trim() !== "") {
-        mustFixNonNone.push(line.trim());
-      }
+    const open = matchFenceOpen(trimmed);
+    if (open !== null) {
+      if (currentHeading === null) preambleLines.push(line);
+      else if (currentHeading === MUST_FIX_HEADING.toLowerCase()) mustFixNonNone.push(trimmed);
+      fence = open;
       continue;
     }
 
@@ -1229,7 +1231,6 @@ function checkRepairEligibility(
       continue;
     }
 
-    const trimmed = line.trim();
     if (trimmed === "") continue;
 
     if (currentHeading === REVIEWED_FILES_HEADING.toLowerCase()) {
@@ -1243,6 +1244,7 @@ function checkRepairEligibility(
     }
   }
 
+  if (fence !== null) return null;
   if (markerCount !== 1 || markerVerdict === null) return null;
   if (verdictLineCount > 1) return null;
   if (verdictLineCount === 1 && verdictLineValue !== markerVerdict) return null;
@@ -1282,21 +1284,29 @@ function checkRepairEligibility(
 function sections(lines: string[], allowed: readonly string[]): Section[] | string {
   const out: Section[] = [];
   const names = new Set(allowed.map(heading => heading.toLowerCase()));
-  let fenced = false;
-  const firstHeading = lines.findIndex(line => !FENCE_RE.test(line) && HEADING_RE.test(line));
-  if (firstHeading === -1) return out;
-  for (const line of lines.slice(firstHeading)) {
-    const fence = FENCE_RE.test(line);
-    if (!fenced && !fence && HEADING_RE.test(line)) {
-      const heading = line.trim().replace(/\s+/g, " ").toLowerCase();
-      if (!names.has(heading)) return `unexpected heading '${line.trim()}'`;
+  let fence: FenceState | null = null;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (fence !== null) {
+      if (out.length > 0) out[out.length - 1]!.lines.push(line);
+      if (isFenceClose(trimmed, fence)) fence = null;
+      continue;
+    }
+    const open = matchFenceOpen(trimmed);
+    if (open !== null) {
+      fence = open;
+      if (out.length > 0) out[out.length - 1]!.lines.push(line);
+      continue;
+    }
+    if (HEADING_RE.test(line)) {
+      const heading = trimmed.replace(/\s+/g, " ").toLowerCase();
+      if (!names.has(heading)) return `unexpected heading '${trimmed}'`;
       out.push({ heading, lines: [] });
       continue;
     }
-    if (fence) fenced = !fenced;
     if (out.length > 0) out[out.length - 1]!.lines.push(line);
   }
-  if (fenced) return "an unclosed code fence";
+  if (fence !== null) return "an unclosed code fence";
   return out;
 }
 
@@ -1443,14 +1453,19 @@ export function parseCommitVerdict(
   if (verdict !== "pass" && verdict !== "findings") return incomplete(`the marker verdict is ${verdict ?? "missing"}`);
 
   const verdictIndices: number[] = [];
-  let inFence = false;
+  let verdictFence: FenceState | null = null;
   for (let i = 0; i < lines.length - 1; i++) {
     const line = lines[i]!;
-    if (FENCE_RE.test(line)) {
-      inFence = !inFence;
+    const trimmed = line.trim();
+    if (verdictFence !== null) {
+      if (isFenceClose(trimmed, verdictFence)) verdictFence = null;
       continue;
     }
-    if (inFence) continue;
+    const open = matchFenceOpen(trimmed);
+    if (open !== null) {
+      verdictFence = open;
+      continue;
+    }
     if (stripVerdictEmphasis(line).toLowerCase().startsWith(VERDICT_LINE_PREFIX.toLowerCase())) {
       verdictIndices.push(i);
     }
@@ -1458,12 +1473,20 @@ export function parseCommitVerdict(
   if (verdictIndices.length !== 1) return incomplete(`expected one verdict line, found ${verdictIndices.length}`);
   const verdictIndex = verdictIndices[0]!;
   const firstSectionIndex = (() => {
-    let fenced = false;
+    let activeFence: FenceState | null = null;
     for (let i = 0; i < lines.length - 1; i++) {
       const line = lines[i]!;
-      const fence = FENCE_RE.test(line);
-      if (!fenced && !fence && HEADING_RE.test(line)) return i;
-      if (fence) fenced = !fenced;
+      const trimmed = line.trim();
+      if (activeFence !== null) {
+        if (isFenceClose(trimmed, activeFence)) activeFence = null;
+        continue;
+      }
+      const open = matchFenceOpen(trimmed);
+      if (open !== null) {
+        activeFence = open;
+        continue;
+      }
+      if (HEADING_RE.test(line)) return i;
     }
     return -1;
   })();

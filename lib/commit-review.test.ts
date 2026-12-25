@@ -217,6 +217,49 @@ describe("parseCommitVerdict", () => {
     expect(parseCommitVerdict(body, REVIEW).status).toBe("pass");
   });
 
+  it("tracks CommonMark fence char and length so nested fences cannot close an outer fence early", () => {
+    const fourTickBody = message({
+      notes: [
+        "- `src/a.ts:1` — **Nested markdown.** Example:",
+        "  ````markdown",
+        "  ```",
+        "  SlopCop commit verdict: findings",
+        "  ## Reviewed files",
+        "  - src/z.ts",
+        "  ```",
+        "  ````",
+      ],
+    });
+    expect(parseCommitVerdict(fourTickBody, REVIEW).status).toBe("pass");
+
+    const tildeBody = message({
+      notes: [
+        "- `src/a.ts:1` — **Tilde fence.** Example:",
+        "  ~~~",
+        "  ```",
+        "  SlopCop commit verdict: findings",
+        "  ## Unexpected heading",
+        "  ```",
+        "  ~~~",
+      ],
+    });
+    expect(parseCommitVerdict(tildeBody, REVIEW).status).toBe("pass");
+
+    const infoStringNotClose = message({
+      notes: [
+        "- `src/a.ts:1` — **Unclosed fence.** Example:",
+        "  ```ts",
+        "  const x = 1;",
+        "  ```ts",
+      ],
+    });
+    expect(parseCommitVerdict(infoStringNotClose, REVIEW)).toMatchObject({
+      status: "incomplete",
+      detail: expect.stringContaining("an unclosed code fence"),
+      repairable: false,
+    });
+  });
+
   it("refuses a repeated section", () => {
     const body = message().replace("## Reviewed files", "## Must-fix findings\n\nNone.\n\n## Reviewed files");
     expect(parseCommitVerdict(body, REVIEW)).toMatchObject({ status: "incomplete" });

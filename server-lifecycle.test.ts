@@ -1048,6 +1048,35 @@ describe("threads retired mid-review", () => {
       await harness.lifecycle.dispose();
     }
   });
+
+  it("catches and logs errors in thread.failed, thread.archived, and thread.deleted listeners without unhandled rejections", async () => {
+    const { bb, harness } = await setup();
+    const errorLog = vi.spyOn(bb.log, "error");
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      (bb.storage.database() as { close(): void }).close();
+      await harness.behavior.emitThreadEvent("thread.failed", {
+        thread: makeThreadResponse({ id: THREAD_ID, status: "error" }),
+        error: "provider error",
+      });
+      await harness.behavior.emitThreadEvent("thread.archived", {
+        thread: makeThreadResponse({ id: THREAD_ID, status: "active" }),
+      });
+      await harness.behavior.emitThreadEvent("thread.deleted", {
+        thread: makeThreadResponse({ id: THREAD_ID, status: "active" }),
+      });
+      await Promise.resolve();
+      expect(unhandled).toEqual([]);
+      expect(errorLog).toHaveBeenCalledWith(expect.stringContaining(`thread.failed handler failed for ${THREAD_ID}:`));
+      expect(errorLog).toHaveBeenCalledWith(expect.stringContaining(`thread.archived handler failed for ${THREAD_ID}:`));
+      expect(errorLog).toHaveBeenCalledWith(expect.stringContaining(`thread.deleted handler failed for ${THREAD_ID}:`));
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      await harness.lifecycle.dispose();
+    }
+  });
 });
 
 describe("bb slopcop runs cancel", () => {

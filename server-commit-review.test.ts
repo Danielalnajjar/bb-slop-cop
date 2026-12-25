@@ -283,12 +283,39 @@ describe("commit reviews", () => {
       await t.idle(badBody);
       expect(await t.show(id)).toMatchObject({ status: "running" });
       expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+      // Duplicate Turn-1 idle replay with the identical body during the grace window is ignored.
       await t.idle(badBody);
+      expect(await t.show(id)).toMatchObject({ status: "running" });
+      expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+      // Once Turn 2 finishes with still-invalid formatting, the review fails closed as incomplete.
+      await t.idle(`${verdict(id, "pass")}\nStill trailing after repair.`);
       expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
       expect(await t.show(id)).toMatchObject({
         status: "incomplete", verdict: null, openMustFix: null,
         detail: "unreadable verdict: the last line is not exactly the marker",
       });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("ignores a duplicate Turn-1 thread.idle replay after live-idle format repair and recovers on Turn 2", async () => {
+    const t = await setup();
+    try {
+      const { id } = await t.start();
+      const staleTurn1 = `${verdict(id, "pass")}\nTrailing note.`;
+      await t.idle(staleTurn1);
+      expect(await t.show(id)).toMatchObject({ status: "running" });
+      expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+
+      // Duplicate Turn-1 idle replay during the repair grace window is ignored.
+      await t.idle(staleTurn1);
+      expect(await t.show(id)).toMatchObject({ status: "running" });
+      expect(t.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+
+      // Turn 2 finishes cleanly with repaired pass.
+      await t.idle(verdict(id, "pass"));
+      expect(await t.show(id)).toMatchObject({ status: "pass", verdict: "pass" });
     } finally {
       await t.stop();
     }

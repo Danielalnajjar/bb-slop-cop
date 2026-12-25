@@ -2360,26 +2360,33 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.events.on("thread.failed", async ({ thread, error }) => {
-    if (thread.originPluginId === bb.pluginId) releaseTerminatedProvision(thread.id);
-    const requestId = failedRequestByThread.get(thread.id);
-    if (
-      requestId !== undefined &&
-      preservedRequestByThread.get(thread.id) === requestId
-    ) {
-      return;
-    }
-
-    const detail = describeThreadFailure(thread.id, error);
-    if (requestId !== undefined) {
-      const retryQueued = await retryExistsFor(thread.id, requestId);
-      if (retryQueued) {
-        preservedRequestByThread.set(thread.id, requestId);
+    try {
+      if (thread.originPluginId === bb.pluginId) releaseTerminatedProvision(thread.id);
+      const requestId = failedRequestByThread.get(thread.id);
+      if (
+        requestId !== undefined &&
+        preservedRequestByThread.get(thread.id) === requestId
+      ) {
         return;
       }
-    }
 
-    clearFailureCorrelation(thread.id);
-    await finishRun(thread.id, null, await detail);
+      if (requestId !== undefined) {
+        const retryQueued = await retryExistsFor(thread.id, requestId);
+        if (retryQueued) {
+          preservedRequestByThread.set(thread.id, requestId);
+          return;
+        }
+      }
+
+      const detail = await describeThreadFailure(thread.id, error);
+      clearFailureCorrelation(thread.id);
+      await finishRun(thread.id, null, detail);
+    } catch (err) {
+      if (watcherSignal?.aborted === true) return;
+      bb.log.error(
+        `thread.failed handler failed for ${thread.id}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   });
 
   function hasReviewInProgress(threadId: string): boolean {
@@ -2398,15 +2405,29 @@ export default async function plugin(bb: BbPluginApi) {
    * still open.
    */
   bb.events.on("thread.archived", async ({ thread }) => {
-    if (thread.originPluginId === bb.pluginId) releaseTerminatedProvision(thread.id);
-    if (!hasReviewInProgress(thread.id)) return;
-    await finishRun(thread.id, null, THREAD_ARCHIVED_REASON);
+    try {
+      if (thread.originPluginId === bb.pluginId) releaseTerminatedProvision(thread.id);
+      if (!hasReviewInProgress(thread.id)) return;
+      await finishRun(thread.id, null, THREAD_ARCHIVED_REASON);
+    } catch (err) {
+      if (watcherSignal?.aborted === true) return;
+      bb.log.error(
+        `thread.archived handler failed for ${thread.id}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   });
 
   bb.events.on("thread.deleted", async ({ thread }) => {
-    if (thread.originPluginId === bb.pluginId) releaseTerminatedProvision(thread.id);
-    if (!hasReviewInProgress(thread.id)) return;
-    await finishRun(thread.id, null, THREAD_DELETED_REASON);
+    try {
+      if (thread.originPluginId === bb.pluginId) releaseTerminatedProvision(thread.id);
+      if (!hasReviewInProgress(thread.id)) return;
+      await finishRun(thread.id, null, THREAD_DELETED_REASON);
+    } catch (err) {
+      if (watcherSignal?.aborted === true) return;
+      bb.log.error(
+        `thread.deleted handler failed for ${thread.id}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   });
 
   async function findDispatchedThreads(run: Run): Promise<string[]> {
@@ -2917,7 +2938,7 @@ export default async function plugin(bb: BbPluginApi) {
       noVerdict === null &&
       !review.repairAttempted &&
       review.threadId !== null &&
-      commitReviews.claimRepair(review.id, outcome.repairVerdict, fromSweep ? sourceHash : null, Date.now())
+      commitReviews.claimRepair(review.id, outcome.repairVerdict, sourceHash, Date.now())
     ) {
       try {
         const repairPrompt = buildFormatRepairPrompt(review, prior, outcome.detail, outcome.repairVerdict);
