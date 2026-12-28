@@ -3749,7 +3749,7 @@ describe("unattended reviews", () => {
   it("refuses a nested subagent's request and holds the review to it", async () => {
     const { bb, harness, sdk, store, announce } = await supervised();
     sdk.stub("threads.get", ({ threadId }) => threadId === "thr_child"
-      ? makeThreadResponse({ id: "thr_child", parentThreadId: THREAD_ID })
+      ? makeThreadResponse({ id: "thr_child", parentThreadId: THREAD_ID, originPluginId: bb.pluginId })
       : reviewThread(bb.pluginId, { id: threadId }));
     try {
       await announce(request("pint_1", "thr_grandchild"), makeThreadResponse({ id: "thr_grandchild", parentThreadId: "thr_child" }));

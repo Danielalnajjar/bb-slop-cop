@@ -2392,16 +2392,18 @@ export default async function plugin(bb: BbPluginApi) {
 
   const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-  /** The review thread a request belongs to: the asking thread, or the ancestor SlopCop spawned. */
+  /** The review thread a request belongs to: the topmost SlopCop thread above the asking one, or itself. */
   async function reviewThreadOf(thread: { id: string; originPluginId?: string | null; parentThreadId?: string | null }): Promise<string | null> {
     let current = thread;
+    let review: string | null = null;
     for (let depth = 0; depth < MAX_THREAD_DEPTH; depth += 1) {
-      if (current.originPluginId === bb.pluginId) return current.id;
+      // A subagent may carry the plugin's ID too, so keep climbing.
+      if (current.originPluginId === bb.pluginId) review = current.id;
       const parent = current.parentThreadId;
-      if (parent == null) return null;
+      if (parent == null) break;
       current = await bounded(() => bb.sdk.threads.get({ threadId: parent }));
     }
-    return null;
+    return review;
   }
 
   async function refuseRequest(reviewThreadId: string, request: PendingRequest): Promise<void> {
