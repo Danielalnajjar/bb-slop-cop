@@ -1,7 +1,7 @@
 // Prior comments this rule already left on the PR. A later run should not
 // open a second thread for the same finding. Matching is path + first line,
 // not GitHub line number (those move). The agent is told to skip; this is
-// not a post-time filter — the plugin does not post.
+// not a post-time filter.
 import { citesLineAt, inlineFinding, summaryFindings, type CarriedFinding } from "./carry";
 import { fixedAt, markerBelongsToRule, parseMarker } from "./marker";
 

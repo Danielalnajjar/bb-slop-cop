@@ -163,6 +163,9 @@ export function evaluateRule(
   if (pullRequest.isDraft && options.includeDraft !== true) {
     return { matched: false, reason: "pull request is a draft" };
   }
+  if (needsIsolation(rule)) {
+    return { matched: false, blockedByTrust: true, reason: ISOLATION_REQUIRED };
+  }
   if (!isTrustedAuthor(pullRequest.authorAssociation, rule.authorTrust)) {
     const login = pullRequest.author?.login ?? "unknown";
     return {
@@ -191,22 +194,17 @@ export function describeTrust(trust: Rule["authorTrust"]): string {
 }
 
 /**
- * Reviewing a PR from `anyone` is the genuinely dangerous corner: the agent
- * runs `gh pr checkout` on a stranger's code and can execute commands in EVERY
- * BB permission mode — the enum is full | auto | accept-edits, and none of them
- * is read-only. So trust is the only real gate, and `full` merely widens an
- * already-open door.
+ * An `anyone` rule reviews a stranger's code, and an agent can run commands in
+ * every BB permission mode (full | auto | accept-edits). It may only run in a
+ * fresh isolated VM (README, "Rules for any author"). SlopCop cannot start one
+ * yet, so such a rule never starts a review, whatever its mode or `--force`.
  */
-export function isDangerousCombination(rule: Rule): boolean {
+export function needsIsolation(rule: Pick<Rule, "authorTrust">): boolean {
   return rule.authorTrust === "anyone";
 }
 
-/** True when the rule is in the worst corner: any author AND full access. */
-export function isSevereCombination(rule: Rule): boolean {
-  return (
-    rule.authorTrust === "anyone" && rule.request?.permissionMode === "full"
-  );
-}
+export const ISOLATION_REQUIRED =
+  "a rule for any author needs an isolated disposable VM, which SlopCop cannot start yet; it never runs on a review machine";
 
 /** Associations that would newly qualify if the trust level were loosened. */
 export function wouldQualifyAt(

@@ -21,6 +21,7 @@ import { isFenceClose, matchFenceOpen, type FenceState } from "./marker";
 import { incompleteReviewReason } from "./verify";
 import type { GhClient } from "./gh";
 import type { Rule } from "./types";
+import { REPAIR_ACK_NOTE, unattendedInstructions } from "./unattended";
 
 export const COMMIT_REVIEW_MAX_WAIT_SECONDS = 120;
 /** Largest fix, in added plus deleted lines, that a follow-up review may cover. */
@@ -663,6 +664,8 @@ section below replaces them.
 
 ${rule.prompt.trim()}
 
+${unattendedInstructions()}
+
 ## NO GITHUB WRITES
 
 Do not run any command that writes to GitHub or the remote: no \`gh pr\` writes,
@@ -788,6 +791,8 @@ The rule's posting instructions, shadow/live mode, and markdown verdict format d
 
 ${rule.prompt.trim()}
 
+${unattendedInstructions()}
+
 ## NO GITHUB WRITES
 
 Do not run any command that writes to GitHub or the remote: no \`gh pr\` writes,
@@ -813,6 +818,8 @@ export type FinderParseResult =
 /** One short follow-up turn when Stage 1 Finder output failed JSON validation. */
 export function buildFinderFormatRepairPrompt(reason: string): string {
   return `Your previous Stage 1 Finder message could not be parsed by SlopCop (format repair retry 1 of 1): ${reason}
+
+${REPAIR_ACK_NOTE}
 
 Do not re-run the review or inspect files again. Respond with ONLY a single raw JSON object and nothing else (no prose, no markdown verdict headers):
 
@@ -973,6 +980,8 @@ shadow or live mode do not apply; the result section below replaces them.
 
 ${rule.prompt.trim()}
 
+${unattendedInstructions()}
+
 ## NO GITHUB WRITES
 
 Do not run any command that writes to GitHub or the remote: no \`gh pr\` writes,
@@ -1049,6 +1058,8 @@ export function buildFormatRepairPrompt(
     : "    None.";
   const elapsedSeconds = Math.max(0, Math.floor((now - review.startedAt) / 1000));
   return `Your previous final message could not be parsed by SlopCop (elapsed ${formatCommitReviewDuration(elapsedSeconds)}; format repair retry 1 of 1): ${detail}
+
+${REPAIR_ACK_NOTE}
 
 Do not re-run the review or inspect files again. Reformat your exact verdict,
 findings, notes, and reviewed paths into a final message matching this exact

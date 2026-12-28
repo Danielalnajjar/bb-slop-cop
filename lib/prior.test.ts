@@ -93,7 +93,7 @@ describe("buildPrompt re-review rules", () => {
     headRefOid: HEAD, isCrossRepository: false, labels: [], files: [],
   } as unknown as PullRequest;
   const closedFindings: ClosedFinding[] = [{ path: "src/a.ts", line: 7, title: "Charge once", summary: "It breaks." }];
-  const context = { rule, pullRequest, runId: "run_3", trigger: "manual", previousVerifiedHead: null } as const;
+  const context = { rule, pullRequest, runId: "run_3", trigger: "manual", previousVerifiedHead: null, fullPatchName: "slopcop-run_3.patch" } as const;
   const incremental = { tree: "c".repeat(40), patchName: "slopcop-run_3.patch" };
 
   it("holds an incremental review to the delta, closed findings, one comment per pattern and no nits", () => {
@@ -129,7 +129,7 @@ describe("buildPrompt re-review rules", () => {
     const full = buildPrompt(context);
     expect(full).not.toContain("## RE-REVIEW RULES");
     expect(full).not.toContain("CLOSED EARLIER FINDINGS");
-    expect(full).toContain("post one finding and list the other locations in it");
+    expect(full).toContain("write one\nfinding and list the other locations in it");
     expect(full).toContain(OFF_DIFF_FINDINGS_HEADING);
     const fullWithClosed = buildPrompt({ ...context, closedFindings });
     expect(fullWithClosed).toContain("## CLOSED EARLIER FINDINGS (DO NOT REOPEN)");

@@ -77,7 +77,7 @@ it("uses partial indexes for hot-poll run, provisioning, and commit-review queri
   const db = new Database(":memory:");
   for (const sql of MIGRATIONS) db.exec(sql);
   // Idempotent re-application of the appended index migrations.
-  for (const sql of MIGRATIONS.slice(-3)) db.exec(sql);
+  for (const sql of MIGRATIONS.filter(sql => sql.startsWith("CREATE INDEX IF NOT EXISTS"))) db.exec(sql);
 
   const insertRun = db.prepare(
     `INSERT INTO runs (id, rule_id, rule_name, repo, pr_number, head_sha, status, mode, detail, started_at, finished_at)

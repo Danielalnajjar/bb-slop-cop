@@ -90,6 +90,9 @@ export function liveVerifyBlockReason(run: {
   if (run.status === "cancelled") {
     return "cancelled runs never reached a verdict — dispatch a new review instead";
   }
+  if (run.status === "incomplete") {
+    return "incomplete runs never reached a verdict — dispatch a new review instead";
+  }
   return null;
 }
 

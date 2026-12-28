@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { execFile } from "node:child_process";
-import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost } from "./test-support/fake-host";
 import plugin from "./server";
 
 vi.mock("node:child_process", () => ({ execFile: vi.fn(), spawn: vi.fn() }));
@@ -76,7 +77,7 @@ it.each([
       polls += 1;
       response = JSON.stringify(Array.from({ length: 5 }, (_, index) => ({
         number: index + 1, title: `PR ${index + 1}`, draft: polls === 1,
-        head: { sha: `sha-${index}` }, base: { ref: "main", sha: "base-sha" },
+        head: { sha: String(index).repeat(40) }, base: { ref: "main", sha: "base-sha" },
         user: { login: "dana" }, author_association: "MEMBER", labels: [],
       })));
     }
@@ -84,7 +85,7 @@ it.each([
     return undefined as never;
   }) as unknown as typeof execFile);
   const { bb, harness } = createFakePluginHost({ settings: pollSeconds === undefined || maxConcurrentReviews === undefined ? {} : { pollSeconds, maxConcurrentReviews } });
-  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
   let spawned = 0;
   harness.inspection.sdk.stub("threads.spawn", () => makeThreadResponse({ id: `thr_${++spawned}` }));
   try {
@@ -122,7 +123,7 @@ it.each([
   let polls = 0;
   const pullRequest = {
     number: 42, title: "Retry after correcting settings", draft: false,
-    head: { sha: "same-head" }, base: { ref: "main", sha: "base-sha" },
+    head: { sha: "e".repeat(40) }, base: { ref: "main", sha: "base-sha" },
     user: { login: "dana" }, author_association: "MEMBER", labels: [],
   };
   vi.mocked(execFile).mockImplementation(((_file: string, args: string[], _options: unknown, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
@@ -137,7 +138,7 @@ it.each([
     return undefined as never;
   }) as unknown as typeof execFile);
   const { bb, harness } = createFakePluginHost({ settings });
-  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
   harness.inspection.sdk.stub("threads.spawn", () => makeThreadResponse({ id: "thr_retry" }));
   try {
     await plugin(bb);
@@ -156,7 +157,7 @@ it.each([
       await vi.advanceTimersByTimeAsync(0);
       await vi.advanceTimersByTimeAsync(15_000);
       expect(await harness.behavior.callRpc("listRuns", {})).toMatchObject({ runs: [{
-        prNumber: 42, headSha: "same-head", status: "reviewing", threadId: "thr_retry",
+        prNumber: 42, headSha: "e".repeat(40), status: "reviewing", threadId: "thr_retry",
       }] });
       expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
     } finally {

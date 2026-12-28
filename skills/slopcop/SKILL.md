@@ -18,7 +18,10 @@ leave them alone unless the user explicitly asks:
   `MEMBER`, `COLLABORATOR`. Note that GitHub's `CONTRIBUTOR` means only "has
   had a commit merged before", **not** write access. Wider matching thresholds
   do not authorize managed repository setup: input preparation requires one
-  of those write-access associations, including when dispatch is forced.
+  of those write-access associations, including when dispatch is forced. A rule
+  with `--trust anyone` never reviews anything, even with `--force`: it needs an
+  isolated disposable VM that SlopCop cannot start yet (README, "Rules for any
+  author"). Do not work around that by changing the trust or permission mode.
 - **shadow mode** (default for new rules) — the rule runs the full review and
   stores the body, but posts nothing. Promote with `--live` only when the user
   has seen a shadow result and asked for it.
@@ -109,31 +112,40 @@ already reviewed.
 ## Run statuses
 
 Each review requests a fresh `git-worktree` environment at the captured PR head,
-retaining the selected machine rather than reusing its checkout. GitHub's captured
-base SHA is included in the review prompt. The agent checks HEAD, tracked-file
-cleanliness, and captured base/history before reading the pinned diff and files.
-Missing head objects cause provider failure, not fallback to the project checkout.
+retaining the selected machine rather than reusing its checkout. Before the thread
+starts, SlopCop pins the head and merge base and prepares the changed-file list and
+patch from Git on that machine; if it cannot, the run is `incomplete` and no thread
+starts. The agent checks HEAD, tracked-file cleanliness, and the merge base before
+reading the patch and files. SlopCop never falls back to the project checkout.
 
 Managed setup hooks and include copying still run. This is not a hermetic input
 receipt: the agent must carry out the checks. On an input-check failure it returns
 plain `Review incomplete: <reason>`, without posting, a header, or a marker.
-SlopCop records that result as `cancelled`, never as a clean review, including
+SlopCop records that result as `incomplete`, never as a clean review, including
 when recovering a finished thread after reload. `--head` waits for that live PR
 head to be observed; it does not select a historical PR version.
+
+Reviews are unattended. SlopCop refuses every approval request and question from a
+review thread or its subagents, and ends any review, PR or commit, 15 minutes after
+it started. If a request was refused and the agent does not state that it read the
+required evidence another way, the review is `incomplete`. There is nothing to
+approve for the user; dispatch again after fixing the reason in `detail`.
 
 `shadowed` (shadow review produced, nothing posted) · `commented` (verified on
 GitHub by marker) · `commented_partial` / `commented_unmarked` /
 `commented_unattributed` (posted but attribution degraded — the prompt contract
 slipped) · `no_comment` (thread finished without posting) · `waiting` (no
 review thread has started) · `skipped` (the review did not dispatch, e.g.
-because the head was superseded) · `cancelled` (the thread
+because the head was superseded) · `incomplete` (required evidence was missing or
+unreadable, a request was refused, the 15 minutes ran out, the PR head or base moved,
+or the final message was unusable; nothing is posted) · `cancelled` (the thread
 ended, errored, was retired, or was cancelled before the review reached a
 verdict) · `failed` (the review ran and its own result or posting failed).
 
 `failed` is the only one that puts a red `failure` on the head SHA, so a run
-with no verdict is `cancelled` instead — including a thread that errors, live
-or reconciled — and a cancelled run never dedupes away
-a later re-review of the same PR.
+with no verdict is `cancelled` or `incomplete` instead, including a thread that
+errors, live or reconciled, and neither ever dedupes away a later re-review of the
+same PR.
 
 A run stays at `reviewing` only while BB still says its thread is working. The
 watcher reconciles once on start, so a thread that errored, went idle, or was
@@ -143,10 +155,10 @@ a waiting or active run and refuses a run that already reached a terminal status
 
 Every comment SlopCop posts carries a visible `🚨 SLOP COP 🚨` header and a
 hidden `<!-- slopcop:… -->` marker; verification polls GitHub for that marker
-rather than trusting the agent's transcript. The agent posts anchored findings
-inline. SlopCop posts one Conversation body from the agent's final message for
-findings outside the current PR diff, or for a clean review. A live agent never
-runs `gh pr review`. Later runs on the same PR receive the rule's prior inline
+rather than trusting the agent's transcript. Only SlopCop posts: the agent lists its
+findings in its final message, and SlopCop posts each line finding inline and one
+Conversation body for findings outside the current PR diff, or for a clean review.
+Do not put posting instructions in a rule's prompt. Later runs on the same PR receive the rule's prior inline
 comments to avoid duplicates. GitHub line comments are a title plus two
 sentences, not the full review memo.
 

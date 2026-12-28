@@ -1,11 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFile, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import {
-  createFakePluginHost,
-  makeQueueEntry,
-  makeThreadResponse,
-} from "@get-bb/plugin-sdk/testing";
+import { makeQueueEntry, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost } from "./test-support/fake-host";
 import plugin from "./server";
 import { createStore } from "./lib/db";
 import { buildThreadTitle } from "./lib/dispatch";
@@ -32,7 +29,7 @@ function makeReviewRun(overrides: Partial<Run> = {}): Run {
     previousVerifiedHead: null,
     threadId: THREAD_ID,
     commentCount: 0,
-    startedAt: 1,
+    startedAt: Date.now(),
     finishedAt: null,
     ...overrides,
   };
@@ -86,12 +83,12 @@ function stubGh(options: {
 } = {}): void {
   let polls = 0;
   let reads = 0;
-  let capturedHead = options.heads?.[0] ?? "sha-7";
+  let capturedHead = options.heads?.[0] ?? "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7";
   const pullRequest = {
     number: 7,
     title: "A PR nobody is reviewing yet",
     draft: options.draft ?? false,
-    head: { sha: "sha-7", ref: "feature-7", repo: { full_name: options.fork ? "dana/widgets" : "acme/widgets" } },
+    head: { sha: "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7", ref: "feature-7", repo: { full_name: options.fork ? "dana/widgets" : "acme/widgets" } },
     base: { ref: "main", sha: "stale-base", repo: { full_name: "acme/widgets" } },
     user: { login: "dana" },
     author_association: options.association ?? "MEMBER",
@@ -114,7 +111,7 @@ function stubGh(options: {
       }
       response = options.baseSha === null ? "" : options.mergeBase?.() ?? options.baseSha ?? "7777777777777777777777777777777777777777";
     } else if (args.includes("repos/acme/widgets/pulls/7")) {
-      capturedHead = options.heads?.[Math.min(reads++, options.heads.length - 1)] ?? options.detailHead?.() ?? options.pollHead?.() ?? "sha-7";
+      capturedHead = options.heads?.[Math.min(reads++, options.heads.length - 1)] ?? options.detailHead?.() ?? options.pollHead?.() ?? "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7";
       response = JSON.stringify({
         ...pullRequest, draft: options.detailDraft?.() ?? pullRequest.draft, head: { ...pullRequest.head, sha: capturedHead },
       });
@@ -139,7 +136,7 @@ function stubGh(options: {
     } else if (options.issueComments && args.some(arg => arg.includes("/issues/7/comments"))) {
       response = JSON.stringify(options.issueComments);
     } else if (args.some((arg) => arg.includes("pulls?"))) {
-      capturedHead = options.pollHead?.() ?? "sha-7";
+      capturedHead = options.pollHead?.() ?? "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7";
       response =
         options.readyPullRequest === true && options.pollOpen?.() !== false
           ? JSON.stringify([
@@ -299,7 +296,8 @@ it.each(["completed", "failed", "cancelled"] as const)(
       expect(await harness.behavior.callRpc("listRuns", {})).toMatchObject({
         runs: expect.arrayContaining([
           expect.objectContaining({ ruleName: "first", status: "reviewing" }),
-          expect.objectContaining({ ruleName: "same-host", status: "reviewing", threadId: "thr_same_host" }),
+          // The time it spent queued is not part of its 15 minutes.
+          expect.objectContaining({ ruleName: "same-host", status: "reviewing", threadId: "thr_same_host", startedAt: Date.now() }),
         ]),
       });
       expect(writes.map(write => write.status)).toEqual(["in_progress", "in_progress"]);
@@ -316,7 +314,7 @@ it.each([false, true])(
   "reconciles an automatic provisioning wait after reload (head changed: %s)",
   async (headChanged) => {
     vi.useFakeTimers();
-    let head = "sha-7";
+    let head = "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7";
     stubGh({ readyPullRequest: true, pollHead: () => head });
     const writes = stubCheckWrites(true);
     let host = createFakePluginHost({
@@ -324,7 +322,7 @@ it.each([false, true])(
     });
     let firstReady = false;
     const configure = () => {
-      host.harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_a", isDefault: true }] }));
+      host.harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_a", path: "/src/host_a", isDefault: true }] }));
       host.harness.inspection.sdk.stub("threads.get", ({ threadId }) => makeThreadResponse({ id: threadId, status: "starting" }));
       host.harness.inspection.sdk.stub("threads.spawn", ({ title }) =>
         makeThreadResponse({ id: title?.includes("manual") ? "thr_manual" : "thr_automatic", status: "starting" }));
@@ -363,14 +361,14 @@ it.each([false, true])(
         expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
         expect((await runs()).runs).toContainEqual(queued);
 
-        if (headChanged) head = "sha-8";
+        if (headChanged) head = "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8";
         firstReady = true; // The persisted event is enough; no live callback.
         await vi.advanceTimersByTimeAsync(15_000);
         expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
         if (headChanged) {
           expect((await runs()).runs).toEqual(expect.arrayContaining([
-            expect.objectContaining({ id: queued?.id, status: "skipped", detail: "superseded by newer head sha-8" }),
-            expect.objectContaining({ ruleName: "automatic", headSha: "sha-8", status: "reviewing", threadId: "thr_automatic" }),
+            expect.objectContaining({ id: queued?.id, status: "skipped", detail: "superseded by newer head b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8" }),
+            expect.objectContaining({ ruleName: "automatic", headSha: "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8", status: "reviewing", threadId: "thr_automatic" }),
           ]));
           expect(writes.map(write => write.status)).toEqual(["in_progress", "completed", "in_progress"]);
         } else {
@@ -441,13 +439,13 @@ it("does not let the automatic review limit hold a free provisioning slot", asyn
 
 it("does not open a settle check for a head already queued by manual dispatch", async () => {
   vi.useFakeTimers();
-  let head = "sha-7";
+  let head = "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7";
   stubGh({ readyPullRequest: true, pollHead: () => head });
   const writes = stubCheckWrites(true);
   const { bb, harness } = createFakePluginHost({
     settings: { pollSeconds: 15, maxConcurrentProvisionsPerHost: 1 },
   });
-  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_a", isDefault: true }] }));
+  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_a", path: "/src/host_a", isDefault: true }] }));
   harness.inspection.sdk.stub("threads.spawn", () => makeThreadResponse({ id: "thr_blocker", status: "starting" }));
   harness.inspection.sdk.stub("threads.events.list", () => [reviewProvisioningEvent("thr_blocker", "active")]);
   harness.inspection.sdk.stub("threads.get", ({ threadId }) => makeThreadResponse({ id: threadId, status: "starting" }));
@@ -461,10 +459,10 @@ it("does not open a settle check for a head already queued by manual dispatch", 
     } });
     expect((await harness.behavior.runCli(["dispatch", "blocker", "7", "--force"])).stdout).toContain("thread=thr_blocker");
     await vi.advanceTimersByTimeAsync(15_000);
-    head = "sha-8";
+    head = "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8";
     expect((await harness.behavior.runCli(["dispatch", "settling", "7"])).stdout).toContain("Queued settling");
     await vi.advanceTimersByTimeAsync(15_000);
-    expect(writes).toMatchObject([{ status: "in_progress", head_sha: "sha-8" }]);
+    expect(writes).toMatchObject([{ status: "in_progress", head_sha: "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8" }]);
     const { runs } = await harness.behavior.callRpc("listRuns", {}) as { runs: Run[] };
     expect(runs.filter(run => run.ruleName === "settling" && run.status === "waiting")).toHaveLength(1);
   } finally {
@@ -483,7 +481,7 @@ it.each(["pre-start failure", "spawn rejection"] as const)(
       settings: { pollSeconds: 15, maxConcurrentProvisionsPerHost: 1 },
     });
     let finishFirstSpawn!: () => void;
-    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_a", isDefault: true }] }));
+    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_a", path: "/src/host_a", isDefault: true }] }));
     harness.inspection.sdk.stub("threads.spawn", () => {
       if (finishFirstSpawn) return makeThreadResponse({ id: "thr_waiting", status: "starting" });
       return new Promise((resolve, reject) => {
@@ -515,7 +513,7 @@ it.each(["pre-start failure", "spawn rejection"] as const)(
       await vi.advanceTimersByTimeAsync(0);
       expect(await harness.behavior.callRpc("listRuns", {})).toMatchObject({
         runs: expect.arrayContaining([
-          expect.objectContaining({ status: "cancelled" }),
+          expect.objectContaining({ status: failure === "spawn rejection" ? "incomplete" : "cancelled" }),
           expect.objectContaining({ status: "reviewing", threadId: "thr_waiting" }),
         ]),
       });
@@ -621,15 +619,14 @@ describe("reconciling runs a restart stranded", () => {
 
     try {
       const service = harness.behavior.runService("watcher");
-      // Live verification retries a bare no_comment once, four seconds later.
       await vi.advanceTimersByTimeAsync(5_000);
       service.controller.abort();
       await service.done;
 
-      // A live review is verified against GitHub, so an unreadable transcript
-      // must not leave the run stranded at `reviewing`.
+      // An unreadable transcript is not a review, and must not leave the run
+      // stranded at `reviewing`.
       expect(store.getRun("run_1")).toMatchObject({
-        status: "no_comment",
+        status: "incomplete",
         finishedAt: expect.any(Number),
       });
       expect(harness.inspection.sdk.callsTo("threads.output")).toHaveLength(1);
@@ -675,7 +672,7 @@ describe("reconciling runs a restart stranded", () => {
 
   it.each(["once_per_pr", "once_per_head_sha"] as const)("retries capacity-skipped rules without duplicate reviews (%s)", async (dedupe) => {
     vi.useFakeTimers();
-    let headSha = "sha-7";
+    let headSha = "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7";
     stubGh({ readyPullRequest: true, pollHead: () => headSha });
     const { bb, harness } = createFakePluginHost({
       settings: { pollSeconds: 15, maxConcurrentReviews: 1 },
@@ -683,7 +680,7 @@ describe("reconciling runs a restart stranded", () => {
     harness.inspection.sdk.stub("threads.queue.list", () => []);
     harness.inspection.sdk.stub("threads.archive", () => ({ ok: true }));
     harness.inspection.sdk.stub("threads.stop", () => ({ ok: true }));
-    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
     harness.inspection.sdk.stub("threads.get", () =>
       makeThreadResponse({ id: THREAD_ID, status: "active" }),
     );
@@ -721,10 +718,10 @@ describe("reconciling runs a restart stranded", () => {
         for (const name of ["first-review", "second-review"]) {
           await vi.advanceTimersByTimeAsync(15_000);
           const run = store.listRuns({}).find(run => run.ruleName === name && run.status === "reviewing");
-          expect(run).toMatchObject({ prNumber: 7, headSha: "sha-7", threadId: expect.any(String) });
+          expect(run).toMatchObject({ prNumber: 7, headSha: "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7", threadId: expect.any(String) });
           await harness.behavior.emitThreadEvent("thread.idle", {
             thread: makeThreadResponse({ id: run!.threadId!, status: "idle" }),
-            lastAssistantText: `🚨 \`slopcop/${name}\` — No issues found.\n\n<!-- slopcop:rule=${name} run=${run!.id} sha=sha-7 kind=summary -->`,
+            lastAssistantText: `🚨 \`slopcop/${name}\` — No issues found.\n\n<!-- slopcop:rule=${name} run=${run!.id} sha=a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7 kind=summary -->`,
           });
           await vi.advanceTimersByTimeAsync(0);
           expect(store.getRun(run!.id)).toMatchObject({ status: "shadowed", finishedAt: expect.any(Number) });
@@ -733,15 +730,15 @@ describe("reconciling runs a restart stranded", () => {
         expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(2);
         expect(store.listRuns({}).filter(run => run.prNumber === 7).map(run => run.status)).toEqual(["shadowed", "shadowed"]);
 
-        headSha = "sha-8";
+        headSha = "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8";
         for (const name of ["first-review", "second-review"]) {
           await vi.advanceTimersByTimeAsync(15_000);
           if (dedupe === "once_per_head_sha") {
             const run = store.listRuns({}).find(run => run.ruleName === name && run.status === "reviewing")!;
-            expect(run).toMatchObject({ headSha: "sha-8" });
+            expect(run).toMatchObject({ headSha: "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8" });
             await harness.behavior.emitThreadEvent("thread.idle", {
               thread: makeThreadResponse({ id: run.threadId!, status: "idle" }),
-              lastAssistantText: `🚨 \`slopcop/${name}\` — No issues found.\n\n<!-- slopcop:rule=${name} run=${run.id} sha=sha-8 kind=summary -->`,
+              lastAssistantText: `🚨 \`slopcop/${name}\` — No issues found.\n\n<!-- slopcop:rule=${name} run=${run.id} sha=b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8 kind=summary -->`,
             });
             await vi.advanceTimersByTimeAsync(0);
           }
@@ -765,7 +762,7 @@ describe("reconciling runs a restart stranded", () => {
     vi.useFakeTimers();
     stubGh({ readyPullRequest: true });
     const { bb, harness } = createFakePluginHost({ settings: { pollSeconds: 15, maxConcurrentReviews: 1 } });
-    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
     harness.inspection.sdk.stub("threads.archive", () => ({ ok: true }));
     harness.inspection.sdk.stub("threads.stop", () => ({ ok: true }));
     let spawned = 0;
@@ -802,7 +799,7 @@ describe("reconciling runs a restart stranded", () => {
 
   it("retains a fresh commit trigger while a ready rule is capacity-deferred across reload", async () => {
     vi.useFakeTimers();
-    let headSha = "sha-7";
+    let headSha = "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7";
     stubGh({ readyPullRequest: true, pollHead: () => headSha });
     let host = createFakePluginHost({ settings: { pollSeconds: 15, maxConcurrentReviews: 1 } });
     let spawned = 0;
@@ -811,7 +808,7 @@ describe("reconciling runs a restart stranded", () => {
       host.harness.inspection.sdk.stub("threads.get", () => makeThreadResponse({ id: THREAD_ID, status: "active" }));
       host.harness.inspection.sdk.stub("threads.archive", () => ({ ok: true }));
       host.harness.inspection.sdk.stub("threads.stop", () => ({ ok: true }));
-      host.harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+      host.harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
       host.harness.inspection.sdk.stub("threads.spawn", () => makeThreadResponse({ id: `thr_reload_${++spawned}` }));
     };
     configure();
@@ -834,7 +831,7 @@ describe("reconciling runs a restart stranded", () => {
       }
       host = await host.harness.lifecycle.reload(plugin);
       configure();
-      headSha = "sha-8";
+      headSha = "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8";
       const restarted = host.harness.behavior.runService("watcher");
       try {
         await vi.advanceTimersByTimeAsync(0);
@@ -844,7 +841,7 @@ describe("reconciling runs a restart stranded", () => {
         for (const name of ["a-ready", "b-commits"]) {
           await vi.advanceTimersByTimeAsync(15_000);
           const run = store.listRuns({}).find(run => run.ruleName === name)!;
-          expect(run).toMatchObject({ status: "reviewing", headSha: "sha-8" });
+          expect(run).toMatchObject({ status: "reviewing", headSha: "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8" });
           expect((await host.harness.behavior.runCli(["runs", "cancel", run.id])).exitCode).toBe(0);
         }
         await vi.advanceTimersByTimeAsync(30_000);
@@ -868,7 +865,7 @@ describe("reconciling runs a restart stranded", () => {
     harness.inspection.sdk.stub("threads.get", () => makeThreadResponse({ id: THREAD_ID, status: "active" }));
     harness.inspection.sdk.stub("threads.archive", () => ({ ok: true }));
     harness.inspection.sdk.stub("threads.stop", () => ({ ok: true }));
-    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
     harness.inspection.sdk.stub("threads.spawn", () => makeThreadResponse({ id: "thr_unwanted" }));
     await plugin(bb);
     const store = createStore(bb.storage.database() as never);
@@ -927,7 +924,7 @@ describe("reconciling runs a restart stranded", () => {
     harness.inspection.sdk.stub("threads.get", () => makeThreadResponse({ id: THREAD_ID, status: "active" }));
     harness.inspection.sdk.stub("threads.archive", () => ({ ok: true }));
     harness.inspection.sdk.stub("threads.stop", () => ({ ok: true }));
-    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
     harness.inspection.sdk.stub("threads.spawn", () => makeThreadResponse({ id: "thr_manual" }));
     await plugin(bb);
     const store = createStore(bb.storage.database() as never);
@@ -1102,7 +1099,7 @@ describe("bb slopcop runs cancel", () => {
   it("keeps a cancellation that lands while the review is still spawning", async () => {
     stubGh({ readyPullRequest: true });
     const { bb, harness } = createFakePluginHost();
-    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
     harness.inspection.sdk.stub("threads.queue.list", () => []);
     harness.inspection.sdk.stub("threads.archive", () => ({ ok: true }));
     harness.inspection.sdk.stub("threads.stop", () => ({ ok: true }));
@@ -1214,7 +1211,7 @@ describe("watcher shutdown", () => {
     try {
       await vi.advanceTimersByTimeAsync(4_000);
       expect(phase === "check" ? releaseCheck : releaseArchive).toBeDefined();
-      expect(store.getRun("run_1")).toMatchObject({ status: "no_comment" });
+      expect(store.getRun("run_1")).toMatchObject({ status: "incomplete" });
       expect((await harness.behavior.runCli(["runs", "cancel", "run_1"])).exitCode).toBe(1);
       service.controller.abort();
       await vi.advanceTimersByTimeAsync(1);
@@ -1227,10 +1224,10 @@ describe("watcher shutdown", () => {
       const restarted = replacement.harness.behavior.runService("watcher");
       await vi.advanceTimersByTimeAsync(0);
       const reloadedStore = createStore(replacement.bb.storage.database() as never);
-      expect(reloadedStore.getRun("run_1")).toMatchObject({ status: "no_comment", finishedAt: expect.any(Number) });
+      expect(reloadedStore.getRun("run_1")).toMatchObject({ status: "incomplete", finishedAt: expect.any(Number) });
       expect(replacement.harness.inspection.sdk.callsTo("threads.archive")).toEqual([[{ threadId: THREAD_ID }]]);
       expect(verificationReads).toBe(readsBeforeReload);
-      expect(writes.at(-1)).toMatchObject({ status: "completed", conclusion: "neutral" });
+      expect(writes.at(-1)).toMatchObject({ status: "completed", conclusion: "cancelled" });
       const writesAfterReload = writes.length;
       releaseCheck?.();
       releaseArchive?.();
@@ -1250,7 +1247,7 @@ describe("watcher shutdown", () => {
     vi.useFakeTimers();
     stubGh({ readyPullRequest: true });
     const { bb, harness } = createFakePluginHost({ settings: { pollSeconds: 15 } });
-    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
     await plugin(bb);
     const store = createStore(bb.storage.database() as never);
     await harness.behavior.callRpc("saveRule", { id: null, rule: {
@@ -1290,7 +1287,7 @@ describe("watcher shutdown", () => {
     vi.useFakeTimers();
     stubGh({ readyPullRequest: true });
     const { bb, harness } = createFakePluginHost({ settings: { pollSeconds: 15 } });
-    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
     await plugin(bb);
     const store = createStore(bb.storage.database() as never);
     await harness.behavior.callRpc("saveRule", { id: null, rule: {
@@ -1373,7 +1370,7 @@ describe("watcher shutdown", () => {
   it("completes an aborted dispatch check after reloading its threadless reservation", async () => {
     vi.useFakeTimers();
     const { bb, harness } = createFakePluginHost({ settings: { pollSeconds: 15 } });
-    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
     const writes = stubCheckWrites();
     stubGh({ readyPullRequest: true });
     await plugin(bb);
@@ -1425,13 +1422,13 @@ describe("watcher shutdown", () => {
     async (phase) => {
       vi.useFakeTimers();
       const { bb, harness } = createFakePluginHost({ settings: { pollSeconds: 15 } });
-      harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+      harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
       let release: (() => void) | undefined;
       let reached = false;
       let polls = 0;
       const pr = {
         number: 7, title: "Ready PR", draft: false,
-        head: { sha: "sha-7" }, base: { ref: "main", sha: "7777777777777777777777777777777777777777" },
+        head: { sha: "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7" }, base: { ref: "main", sha: "7777777777777777777777777777777777777777" },
         user: { login: "dana" }, author_association: "MEMBER", labels: [],
       };
       vi.mocked(execFile).mockImplementation(((
@@ -1503,7 +1500,7 @@ describe("watcher shutdown", () => {
             status: "cancelled", threadId: null, finishedAt: null,
             detail: "plugin stopped before dispatch completed",
           });
-          expect(store.hasSettlingDuplicate(runsAtStop[0]!.ruleId, "acme/widgets", 7, "sha-7", "once_per_head_sha", "shadow")).toBe(false);
+          expect(store.hasSettlingDuplicate(runsAtStop[0]!.ruleId, "acme/widgets", 7, "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7", "once_per_head_sha", "shadow")).toBe(false);
         }
         const callsAtStop = vi.mocked(execFile).mock.calls.length;
         release?.();
@@ -1522,15 +1519,17 @@ describe("watcher shutdown", () => {
 
 
 describe("manual dispatch head selection", () => {
+  const OLD_HEAD = "a".repeat(40);
+  const PUSHED_HEAD = "b".repeat(40);
   it.each([
-    { name: "waits for the pushed head before reserving", heads: ["old", "old", "pushed"], expected: "pushed", success: true },
-    { name: "refuses an unobserved head without reserving", heads: ["old"], expected: "pushed", success: false },
-    { name: "prints the dispatched head without --head", heads: ["old"], expected: undefined, success: true },
+    { name: "waits for the pushed head before reserving", heads: [OLD_HEAD, OLD_HEAD, PUSHED_HEAD], expected: PUSHED_HEAD, success: true },
+    { name: "refuses an unobserved head without reserving", heads: [OLD_HEAD], expected: PUSHED_HEAD, success: false },
+    { name: "prints the dispatched head without --head", heads: [OLD_HEAD], expected: undefined, success: true },
   ])("$name", async ({ heads, expected, success }) => {
     vi.useFakeTimers();
     stubGh({ heads });
     const { bb, harness } = createFakePluginHost();
-    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
     harness.inspection.sdk.stub("threads.spawn", () => makeThreadResponse({ id: THREAD_ID }));
     await plugin(bb);
     const store = createStore(bb.storage.database() as never);
@@ -1548,12 +1547,12 @@ describe("manual dispatch head selection", () => {
       const result = await pending;
       expect(result.exitCode).toBe(success ? 0 : 1);
       if (success) {
-        expect(store.listRuns({ limit: 10 })).toMatchObject([{ headSha: expected ?? "old", status: "reviewing" }]);
-        expect(result.stdout).toContain(`head=${expected ?? "old"}`);
+        expect(store.listRuns({ limit: 10 })).toMatchObject([{ headSha: expected ?? OLD_HEAD, status: "reviewing" }]);
+        expect(result.stdout).toContain(`head=${expected ?? OLD_HEAD}`);
       } else {
         expect(store.listRuns({ limit: 10 })).toEqual([]);
-        expect(result.stderr).toContain("expected pushed");
-        expect(result.stderr).toContain("observed old");
+        expect(result.stderr).toContain(`expected ${PUSHED_HEAD}`);
+        expect(result.stderr).toContain(`observed ${OLD_HEAD}`);
       }
     } finally {
       await harness.lifecycle.dispose();
@@ -1564,7 +1563,7 @@ describe("manual dispatch head selection", () => {
 it.each([["cli", "cli"], ["rpc", "rpc"], ["rpc", "cli"]] as const)("admits only one concurrent %s/%s dispatch for the same rule/PR/head", async (firstSurface, secondSurface) => {
   stubGh();
   const { bb, harness } = createFakePluginHost();
-  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
   harness.inspection.sdk.stub("threads.spawn", () => makeThreadResponse({ id: THREAD_ID }));
   await plugin(bb);
   const store = createStore(bb.storage.database() as never);
@@ -1601,8 +1600,10 @@ it("records a poller's duplicate skip while a manual review is still preparing",
   vi.useFakeTimers();
   stubGh({ readyPullRequest: true });
   const { bb, harness } = createFakePluginHost({ settings: { pollSeconds: 15 } });
-  let releasePreparation!: (value: unknown) => void;
-  harness.inspection.sdk.stub("projects.get", () => new Promise(resolve => { releasePreparation = resolve; }));
+  const project = { sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] };
+  let releasePreparation: ((value: unknown) => void) | undefined;
+  harness.inspection.sdk.stub("projects.get", () =>
+    releasePreparation === undefined ? new Promise(resolve => { releasePreparation = resolve; }) : project);
   harness.inspection.sdk.stub("threads.spawn", () => makeThreadResponse({ id: THREAD_ID }));
   await plugin(bb);
   const store = createStore(bb.storage.database() as never);
@@ -1621,7 +1622,7 @@ it("records a poller's duplicate skip while a manual review is still preparing",
     expect(store.listRuns().filter(run => run.status === "skipped")).toMatchObject([
       { detail: expect.stringContaining(winner.id), threadId: null },
     ]);
-    releasePreparation({ sources: [{ hostId: "host_default", isDefault: true }] });
+    releasePreparation!(project);
     await manual;
     expect(store.getRun(winner.id)?.status).toBe("reviewing");
     expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
@@ -1635,7 +1636,7 @@ it("records a poller's duplicate skip while a manual review is still preparing",
 it("admits a re-review after cancelling the previous run on the same head", async () => {
   stubGh();
   const { bb, harness } = createFakePluginHost();
-  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
   harness.inspection.sdk.stub("threads.spawn", () => makeThreadResponse({ id: THREAD_ID }));
   harness.inspection.sdk.stub("threads.stop", () => ({ ok: true }));
   harness.inspection.sdk.stub("threads.archive", () => ({ ok: true }));
@@ -1661,7 +1662,7 @@ it("admits a re-review after cancelling the previous run on the same head", asyn
 it.each(["cli", "rpc"] as const)("allows an explicit forced %s re-review of an already admitted head", async (surface) => {
   stubGh();
   const { bb, harness } = createFakePluginHost();
-  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
   harness.inspection.sdk.stub("threads.spawn", () => makeThreadResponse({ id: THREAD_ID }));
   await plugin(bb);
   const store = createStore(bb.storage.database() as never);
@@ -1687,7 +1688,7 @@ it.each(["cli", "rpc"] as const)("allows an explicit forced %s re-review of an a
 it("reviews a draft by hand only with --include-draft", async () => {
   stubGh({ draft: true });
   const { bb, harness } = createFakePluginHost();
-  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
   harness.inspection.sdk.stub("threads.spawn", () => makeThreadResponse({ id: THREAD_ID }));
   await plugin(bb);
   const store = createStore(bb.storage.database() as never);
@@ -1705,7 +1706,7 @@ it("reviews a draft by hand only with --include-draft", async () => {
     expect(store.listRuns({ limit: 10 })).toEqual([]);
     const dispatched = await harness.behavior.runCli(["dispatch", "draft-review", "7", "--include-draft"]);
     expect(dispatched.exitCode).toBe(0);
-    expect(store.listRuns({ limit: 10 })).toMatchObject([{ headSha: "sha-7", detail: null }]);
+    expect(store.listRuns({ limit: 10 })).toMatchObject([{ headSha: "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7", detail: null }]);
   } finally {
     await harness.lifecycle.dispose();
   }
@@ -1728,8 +1729,15 @@ describe("automatic review ranges", () => {
 
   type Delta = ReturnType<typeof patchResult> | { kind: "oversize"; tree: string } |
     { kind: "miss"; reason: string; detail: string } | Error;
+  const fullPatch = "diff --git a/src/changed.ts b/src/changed.ts\n+whole PR range\n";
+  const prepared: { base: string; head: string }[] = [];
   function reviewHost(delta: Delta | ((input: { head: string }) => Delta | Promise<Delta>) = patchResult(), maxConcurrentProvisionsPerHost = 2) {
+    prepared.length = 0;
     const host = createFakePluginHost({
+      prepare: ({ input }) => {
+        prepared.push(input as { base: string; head: string });
+        return { kind: "ready", files: ["src/changed.ts", testPath], patchBase64: Buffer.from(fullPatch).toString("base64"), follow: null };
+      },
       settings: { pollSeconds: 15, maxConcurrentProvisionsPerHost },
       experimental_callHostRpc: async ({ method, input, hostId }) => {
         expect(method).toBe("reviewDelta");
@@ -1807,6 +1815,9 @@ describe("automatic review ranges", () => {
       attribution: "marker",
     }]);
   }
+
+  const finalSummary = (run: Run) =>
+    `🚨 **SLOP COP** 🚨 · \`${ruleName}\`\n\nReviewed.\n\n<!-- slopcop:rule=${ruleName} run=${run.id} sha=${run.headSha} kind=summary -->`;
 
   function promptAt(harness: ReturnType<typeof reviewHost>["harness"], index: number): string {
     const spawn = harness.inspection.sdk.callsTo("threads.spawn")[index]?.[0] as
@@ -1901,7 +1912,11 @@ describe("automatic review ranges", () => {
           expect(prompt).not.toContain(testPath);
           expect(prompt).not.toContain(`git diff ${fullBase}...${pushedHead}`);
         } else {
-          expect(prompt).toContain(`Inspect \`git diff ${fullBase}...${pushedHead}\` and full files`);
+          expect(prepared).toMatchObject([{ base: fullBase, head: pushedHead }]);
+          expect(prompt).toContain(`complete PR diff, \`${fullBase}...${pushedHead}\``);
+          const uploads = harness.inspection.sdk.callsTo("projects.attachments.upload");
+          expect(uploads).toHaveLength(1);
+          expect((uploads[0]![0] as { clientFile: Uint8Array }).clientFile).toEqual(Buffer.from(fullPatch));
           expect(prompt).toContain(testPath);
         }
       } finally {
@@ -2000,7 +2015,8 @@ describe("automatic review ranges", () => {
           sequence: 1,
         });
         await vi.advanceTimersByTimeAsync(0);
-        expect(sdk.callsTo("projects.attachments.upload")).toHaveLength(uploads);
+        // The review that occupied the host attached its own full patch.
+        expect(sdk.callsTo("projects.attachments.upload")).toHaveLength(uploads + 1);
         expect(sdk.callsTo("threads.spawn")).toHaveLength(2);
         expect(promptAt(harness, 1)).toContain(`- Review range: tree \`${baselineTree}\` to head \`${pushedHead}\``);
         expect(promptAt(harness, 1)).toContain("Inspect only this patch");
@@ -2053,7 +2069,7 @@ describe("automatic review ranges", () => {
         await vi.advanceTimersByTimeAsync(0);
         expect(sdk.callsTo("threads.spawn")).toHaveLength(2);
         expect(promptAt(harness, 1)).toContain("- Review scope: full");
-        expect(promptAt(harness, 1)).toContain(`Inspect \`git diff ${retargetedBase}...${pushedHead}\``);
+        expect(promptAt(harness, 1)).toContain(`complete PR diff, \`${retargetedBase}...${pushedHead}\``);
         expect(store.listRuns().find(run => run.headSha === pushedHead && run.threadId !== null)?.scopeNote).toBe(
           `base_moved: PR merge base moved from ${fullBase} to ${retargetedBase} while waiting for provisioning`);
       } finally {
@@ -2166,7 +2182,7 @@ describe("automatic review ranges", () => {
         expect((await harness.behavior.runCli(["dispatch", ruleName, "7", "--force"])).exitCode).toBe(0);
         expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
         expect(promptAt(harness, 0)).toContain("- Review scope: full");
-        expect(promptAt(harness, 0)).toContain(`Inspect \`git diff ${fullBase}...${pushedHead}\``);
+        expect(promptAt(harness, 0)).toContain(`complete PR diff, \`${fullBase}...${pushedHead}\``);
         expect(store.listRuns().find(run => run.status === "reviewing")?.scopeNote)
           .toBe("forced: a forced dispatch reviews the full diff");
       } finally {
@@ -2766,7 +2782,7 @@ describe("automatic review ranges", () => {
         const [run] = store.listRuns();
         reviewedRunId = run!.id;
         await harness.behavior.emitThreadEvent("thread.idle", {
-          thread: makeThreadResponse({ id: run!.threadId!, status: "idle" }), lastAssistantText: "One finding",
+          thread: makeThreadResponse({ id: run!.threadId!, status: "idle" }), lastAssistantText: finalSummary(run!),
         });
         await vi.advanceTimersByTimeAsync(0);
         expect(store.getRun(run!.id)?.status).toBe("commented");
@@ -2846,7 +2862,7 @@ describe("automatic review ranges", () => {
         const [run] = store.listRuns();
         reviewedRunId = run!.id;
         await harness.behavior.emitThreadEvent("thread.idle", {
-          thread: makeThreadResponse({ id: run!.threadId!, status: "idle" }), lastAssistantText: "One finding",
+          thread: makeThreadResponse({ id: run!.threadId!, status: "idle" }), lastAssistantText: finalSummary(run!),
         });
         await vi.advanceTimersByTimeAsync(0);
         expect(store.getRun(run!.id)?.status).toBe("commented");
@@ -2938,7 +2954,7 @@ describe("automatic review ranges", () => {
         expect(promptAt(harness, 0)).toContain("- Review scope: incremental");
         verifiedRunId = run.id;
         await harness.behavior.emitThreadEvent("thread.idle", {
-          thread: makeThreadResponse({ id: run.threadId!, status: "idle" }), lastAssistantText: "One finding",
+          thread: makeThreadResponse({ id: run.threadId!, status: "idle" }), lastAssistantText: finalSummary(run!),
         });
         await vi.advanceTimersByTimeAsync(0);
         expect(store.getRun(run.id)?.status).toBe("commented");
@@ -3001,15 +3017,15 @@ describe("automatic review ranges", () => {
 });
 
 it.each([
-  { name: "implicit project default", environment: undefined, machine: { type: "existing", hostId: "host_configured_default" }, usesDefault: true },
-  { name: "project default", environment: { type: "project-default" }, machine: { type: "existing", hostId: "host_configured_default" }, usesDefault: true },
-  { name: "host without hostId", environment: { type: "host", workspace: { type: "unmanaged", path: "/owner/dirty" } }, machine: { type: "existing", hostId: "host_configured_default" }, usesDefault: true },
-  { name: "provider without machine", environment: { type: "provider", environmentProviderId: "git-worktree" }, machine: { type: "existing", hostId: "host_configured_default" }, usesDefault: true },
+  { name: "implicit project default", environment: undefined, machine: { type: "existing", hostId: "host_configured_default" } },
+  { name: "project default", environment: { type: "project-default" }, machine: { type: "existing", hostId: "host_configured_default" } },
+  { name: "host without hostId", environment: { type: "host", workspace: { type: "unmanaged", path: "/owner/dirty" } }, machine: { type: "existing", hostId: "host_configured_default" } },
+  { name: "provider without machine", environment: { type: "provider", environmentProviderId: "git-worktree" }, machine: { type: "existing", hostId: "host_configured_default" } },
   { name: "host checkout", environment: { type: "host", hostId: "host_air", workspace: { type: "unmanaged", path: "/owner/dirty" } }, machine: { type: "existing", hostId: "host_air" } },
   { name: "provider existing path", environment: { type: "provider", environmentProviderId: "git-worktree", inputs: { kind: "existing", path: "/owner/dirty" }, machine: { type: "existing", hostId: "host_air" } }, machine: { type: "existing", hostId: "host_air" } },
   { name: "reused environment", environment: { type: "reuse", environmentId: "env_owner" }, machine: { type: "existing", hostId: "host_air" } },
   { name: "new machine selection", environment: { type: "provider", environmentProviderId: "project-checkout", machine: { type: "new", machineProviderId: "cloud", inputs: { region: "west" } } }, machine: { type: "new", machineProviderId: "cloud", inputs: { region: "west" } } },
-])("pins the captured fork head in a fresh worktree instead of $name", async ({ environment, machine, usesDefault }) => {
+])("pins the captured fork head in a fresh worktree instead of $name", async ({ environment, machine }) => {
   const head = "d2759ef1b6fe51657eda5a45a3cc7a4ad1638394";
   const base = "c875a8e02967cb885eaf1e28147479238a2da522";
   stubGh({ heads: [head, "later-head"], baseSha: base, fork: true });
@@ -3020,9 +3036,9 @@ it.each([
     return makeThreadResponse({ id: THREAD_ID });
   });
   harness.inspection.sdk.stub("projects.get", () => ({ sources: [
-    { hostId: "host_first", isDefault: false },
-    { hostId: "host_configured_default", isDefault: true },
-    { hostId: "host_last", isDefault: false },
+    { hostId: "host_air", path: "/src/air", isDefault: false },
+    { hostId: "host_configured_default", path: "/src/default", isDefault: true },
+    { hostId: "host_last", path: "/src/last", isDefault: false },
   ] }));
   harness.inspection.sdk.stub("environments.get", () => ({ projectId: "project", hostId: "host_air" }));
   await plugin(bb);
@@ -3046,12 +3062,12 @@ it.each([
       inputs: { branch: { kind: "named", name: head } },
       machine,
     });
-    expect(harness.inspection.sdk.callsTo("projects.get")).toEqual(usesDefault ? [[{ projectId: "project" }]] : []);
-    expect(request).not.toHaveProperty("input");
     // Prompt and diff use the captured merge base and head, not PR base.sha or a later head.
-    expect(request.prompt).toContain(`- Base SHA: ${base}`);
-    expect(request.prompt).toContain(`git diff ${base}...${head}`);
-    expect(request.prompt).toContain("- From a fork: yes");
+    const [prompt, patch] = request.input as [{ text: string }, unknown];
+    expect(patch).toMatchObject({ type: "localFile", name: expect.stringMatching(/\.patch$/) });
+    expect(prompt.text).toContain(`- Base SHA: ${base}`);
+    expect(prompt.text).toContain(`complete PR diff, \`${base}...${head}\``);
+    expect(prompt.text).toContain("- From a fork: yes");
     expect(store.listRuns({ limit: 1 })[0]).toMatchObject({ headSha: head, status: "reviewing", threadId: THREAD_ID });
   } finally {
     await harness.lifecycle.dispose();
@@ -3062,7 +3078,7 @@ it.each(["spawn rejects", "provisioning fails after spawn"])("keeps the captured
   stubGh();
   const writes = stubCheckWrites();
   const { bb, harness } = createFakePluginHost();
-  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
   harness.inspection.sdk.stub("threads.queue.list", () => []);
   harness.inspection.sdk.stub("threads.archive", () => ({ ok: true }));
   harness.inspection.sdk.stub("threads.spawn", () => {
@@ -3085,11 +3101,13 @@ it.each(["spawn rejects", "provisioning fails after spawn"])("keeps the captured
         thread: makeThreadResponse({ id: THREAD_ID, status: "error" }), error: "captured head is unavailable",
       });
     }
-    expect(store.listRuns({ limit: 1 })[0]).toMatchObject({ status: "cancelled", commentCount: 0, finishedAt: expect.any(Number) });
+    expect(store.listRuns({ limit: 1 })[0]).toMatchObject({
+      status: failure === "spawn rejects" ? "incomplete" : "cancelled", commentCount: 0, finishedAt: expect.any(Number),
+    });
     const spawns = harness.inspection.sdk.callsTo("threads.spawn");
     expect(spawns).toHaveLength(1);
-    // A same-repo head is named by its origin branch so the provider fetches it.
-    expect(spawns[0]![0]).toMatchObject({ environment: { type: "provider", environmentProviderId: "git-worktree", inputs: { branch: { kind: "named", name: "origin/feature-7" } } } });
+    // Preparation fetched the head on this machine, so the worktree is pinned to the commit.
+    expect(spawns[0]![0]).toMatchObject({ environment: { type: "provider", environmentProviderId: "git-worktree", inputs: { branch: { kind: "named", name: "a7".repeat(20) } } } });
     expect(writes).toContainEqual(expect.objectContaining({ conclusion: "cancelled" }));
     expect(writes.some(write => "body" in write)).toBe(false);
   } finally {
@@ -3114,7 +3132,7 @@ it.each([
       request: { projectId: "project", providerId: "codex", model: "test", ...(environment === undefined ? {} : { environment }) },
     } }) as { rule: { id: string } };
     await harness.behavior.callRpc("dispatchNow", { ruleId: rule.id, prNumber: 7 });
-    expect(store.listRuns({ limit: 1 })[0]).toMatchObject({ status: "cancelled", threadId: null, commentCount: 0, finishedAt: expect.any(Number) });
+    expect(store.listRuns({ limit: 1 })[0]).toMatchObject({ status: "incomplete", threadId: null, commentCount: 0, finishedAt: expect.any(Number) });
     expect(harness.inspection.sdk.callsTo("threads.spawn")).toEqual([]);
   } finally {
     await harness.lifecycle.dispose();
@@ -3133,8 +3151,9 @@ it.each(["write_access", "anyone"] as const)("does not execute managed preparati
       request: { projectId: "project", providerId: "codex", model: "test" },
     } }) as { rule: { id: string } };
     const dispatched = await harness.behavior.callRpc("dispatchNow", { ruleId: rule.id, prNumber: 7, force: true });
-    expect(dispatched).toMatchObject({ threadId: null, blockedReason: expect.stringContaining("write-access trusted") });
-    expect(store.listRuns({ limit: 1 })[0]).toMatchObject({ status: "cancelled", detail: expect.stringContaining("write-access trusted"), threadId: null });
+    const [status, reason] = authorTrust === "anyone" ? ["skipped", "isolated disposable VM"] : ["incomplete", "write-access trusted"];
+    expect(dispatched).toMatchObject({ threadId: null, blockedReason: expect.stringContaining(reason!) });
+    expect(store.listRuns({ limit: 1 })[0]).toMatchObject({ status, detail: expect.stringContaining(reason!), threadId: null });
     expect(harness.inspection.sdk.callsTo("threads.spawn")).toEqual([]);
   } finally {
     await harness.lifecycle.dispose();
@@ -3178,7 +3197,7 @@ it.each([
   { name: "ambiguous defaults", sources: [{ hostId: "host_a", isDefault: true }, { hostId: "host_b", isDefault: true }] },
   { name: "default without a host", sources: [{ hostId: "", isDefault: true }] },
   { name: "unavailable project", sources: null },
-])("cancels preparation on $name instead of choosing a fallback host", async ({ sources }) => {
+])("ends incomplete on $name instead of choosing a fallback host", async ({ sources }) => {
   stubGh();
   const writes = stubCheckWrites();
   const { bb, harness } = createFakePluginHost();
@@ -3198,7 +3217,7 @@ it.each([
     expect(harness.inspection.sdk.callsTo("projects.get")).toEqual([[{ projectId: "configured-project" }]]);
     expect(harness.inspection.sdk.callsTo("threads.spawn")).toEqual([]);
     expect(store.listRuns({ limit: 1 })[0]).toMatchObject({
-      status: "cancelled", threadId: null, commentCount: 0, finishedAt: expect.any(Number),
+      status: "incomplete", threadId: null, commentCount: 0, finishedAt: expect.any(Number),
       detail: expect.stringContaining(sources === null ? "unavailable" : "default project source"),
     });
     expect(writes).toContainEqual(expect.objectContaining({ conclusion: "cancelled" }));
@@ -3212,7 +3231,7 @@ it("reviews a ready PR without comparing an unrelated draft or idle poll", async
   vi.useFakeTimers();
   stubGh({ readyPullRequest: true, unrelatedDraft: true });
   const { bb, harness } = createFakePluginHost({ settings: { pollSeconds: 15 } });
-  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
   harness.inspection.sdk.stub("threads.spawn", () => makeThreadResponse({ id: THREAD_ID }));
   await plugin(bb);
   const store = createStore(bb.storage.database() as never);
@@ -3243,7 +3262,7 @@ it("reviews a ready PR without comparing an unrelated draft or idle poll", async
 
 async function setupSettling(settleMinutes = 1, options: Parameters<typeof stubGh>[0] = {}) {
   vi.useFakeTimers();
-  let head = "sha-7";
+  let head = "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7";
   stubGh({ ...options, readyPullRequest: true, pollHead: () => head });
   const writes = stubCheckWrites(true);
   let spawned = 0;
@@ -3251,7 +3270,7 @@ async function setupSettling(settleMinutes = 1, options: Parameters<typeof stubG
     harness.inspection.sdk.stub("threads.stop", () => ({ ok: true }));
     harness.inspection.sdk.stub("threads.archive", () => ({ ok: true }));
     harness.inspection.sdk.stub("threads.get", () => makeThreadResponse({ status: "active" }));
-    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+    harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
     harness.inspection.sdk.stub("threads.spawn", () => makeThreadResponse({ id: `thr_settle_${++spawned}` }));
   };
   const host = createFakePluginHost({ settings: { pollSeconds: 15, maxConcurrentReviews: 1 } });
@@ -3272,17 +3291,17 @@ it("supersedes only unfinished runs of this rule, PR and older heads", async () 
   try {
     await vi.advanceTimersByTimeAsync(15_000);
     const old = store.listRuns()[0]!;
-    store.insertRun(makeReviewRun({ id: "same", ruleId: rule.id, prNumber: 7, headSha: "sha-8", mode: "live", status: "dispatched", threadId: null, finishedAt: null }));
+    store.insertRun(makeReviewRun({ id: "same", ruleId: rule.id, prNumber: 7, headSha: "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8", mode: "live", status: "dispatched", threadId: null, finishedAt: null }));
     // Force admission later so the same-head run can coexist with the new one.
     store.insertRun(makeReviewRun({ id: "finished", ruleId: rule.id, prNumber: 7, mode: "live", status: "commented", finishedAt: 1 }));
     store.insertRun(makeReviewRun({ id: "other-rule", prNumber: 7, threadId: "thr_other_rule" }));
     store.insertRun(makeReviewRun({ id: "other-pr", ruleId: rule.id, threadId: "thr_other_pr" }));
-    push("sha-8");
+    push("b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8");
     await vi.advanceTimersByTimeAsync(15_000);
     expect(store.getRun(old.id)?.status).toBe("reviewing"); // A dedupe skip is not admission.
     const result = await harness.behavior.runCli(["dispatch", "settling-review", "7", "--force"]);
     expect(result.exitCode).toBe(0);
-    expect(store.getRun(old.id)).toMatchObject({ status: "cancelled", detail: expect.stringContaining("sha-8") });
+    expect(store.getRun(old.id)).toMatchObject({ status: "cancelled", detail: expect.stringContaining("b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8") });
     expect(store.getRun("same")?.status).toBe("dispatched");
     expect(store.getRun("finished")?.status).toBe("commented");
     expect(store.getRun("other-rule")?.status).toBe("reviewing");
@@ -3290,7 +3309,7 @@ it("supersedes only unfinished runs of this rule, PR and older heads", async () 
     expect(harness.inspection.sdk.callsTo("threads.stop")).toHaveLength(1);
     expect(writes).toContainEqual(expect.objectContaining({
       endpoint: "repos/acme/widgets/check-runs/47", status: "completed", conclusion: "cancelled",
-      output: expect.objectContaining({ summary: expect.stringContaining("sha-8") }),
+      output: expect.objectContaining({ summary: expect.stringContaining("b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8") }),
     }));
   } finally {
     service.controller.abort();
@@ -3305,28 +3324,28 @@ it("restarts a live settle wait on a push, retires its queued check, and dispatc
   const service = harness.behavior.runService("watcher");
   try {
     await vi.advanceTimersByTimeAsync(15_000);
-    push("sha-8");
+    push("b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8");
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(writes).toContainEqual(expect.objectContaining({ head_sha: "sha-8", status: "queued" }));
+    expect(writes).toContainEqual(expect.objectContaining({ head_sha: "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8", status: "queued" }));
     const check = await harness.behavior.runCli(["check", "settling-review", "7"]);
     expect(check.stdout).toContain("waiting to settle");
-    push("sha-9");
+    push("c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9");
     await vi.advanceTimersByTimeAsync(60_000);
     expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
     expect(store.listRuns()).toEqual(expect.arrayContaining([
-      expect.objectContaining({ headSha: "sha-8", status: "skipped", detail: expect.stringContaining("sha-9") }),
-      expect.objectContaining({ headSha: "sha-9", status: "waiting" }),
+      expect.objectContaining({ headSha: "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8", status: "skipped", detail: expect.stringContaining("c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9") }),
+      expect.objectContaining({ headSha: "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9", status: "waiting" }),
     ]));
     const replaced = await harness.behavior.runCli(["check", "settling-review", "7"]);
     expect(replaced.stdout).toContain("skipped");
     expect(writes).toContainEqual(expect.objectContaining({
       endpoint: "repos/acme/widgets/check-runs/48", status: "completed", conclusion: "neutral",
-      output: expect.objectContaining({ summary: expect.stringContaining("sha-9") }),
+      output: expect.objectContaining({ summary: expect.stringContaining("c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9") }),
     }));
     await vi.advanceTimersByTimeAsync(45_000);
     expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(2);
-    expect(store.listRuns().filter(run => run.headSha === "sha-9")).toMatchObject([{ status: "reviewing" }]);
-    expect(writes.filter(write => write.head_sha === "sha-9")).toMatchObject([{ status: "queued" }]);
+    expect(store.listRuns().filter(run => run.headSha === "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9")).toMatchObject([{ status: "reviewing" }]);
+    expect(writes.filter(write => write.head_sha === "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9")).toMatchObject([{ status: "queued" }]);
     expect(writes.filter(write => write.endpoint === "repos/acme/widgets/check-runs/49")).toMatchObject([{ status: "in_progress" }]);
   } finally {
     service.controller.abort();
@@ -3345,11 +3364,11 @@ it.each([false, true])("promotes the same waiting run and check after reload (ch
     const service = host.harness.behavior.runService("watcher");
     try {
       await vi.advanceTimersByTimeAsync(15_000);
-      first.push("sha-8");
+      first.push("b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8");
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(first.writes.filter(write => write.head_sha === "sha-8")).toMatchObject([{ status: "queued" }]);
+      expect(first.writes.filter(write => write.head_sha === "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8")).toMatchObject([{ status: "queued" }]);
       const db = host.bb.storage.database();
-      runId = createStore(db as never).listRuns().find(run => run.headSha === "sha-8")!.id;
+      runId = createStore(db as never).listRuns().find(run => run.headSha === "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8")!.id;
       // GitHub may have created the check just before loss of the local POST acknowledgment.
       if (loseId) db.prepare("UPDATE runs SET check_run_id = NULL WHERE id = ?").run(runId);
     } finally {
@@ -3364,9 +3383,9 @@ it.each([false, true])("promotes the same waiting run and check after reload (ch
       expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
       await vi.advanceTimersByTimeAsync(15_000); // The original deadline, before a reset would expire.
       expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
-      expect(first.writes.filter(write => write.head_sha === "sha-8")).toMatchObject([{ status: "queued" }]);
+      expect(first.writes.filter(write => write.head_sha === "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8")).toMatchObject([{ status: "queued" }]);
       expect(first.writes.filter(write => write.endpoint === "repos/acme/widgets/check-runs/48")).toMatchObject([{ status: "in_progress" }]);
-      expect(createStore(host.bb.storage.database() as never).listRuns().filter(run => run.headSha === "sha-8")).toMatchObject([{ status: "reviewing" }]);
+      expect(createStore(host.bb.storage.database() as never).listRuns().filter(run => run.headSha === "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8")).toMatchObject([{ status: "reviewing" }]);
       await vi.advanceTimersByTimeAsync(30_000);
       expect(host.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
     } finally {
@@ -3384,16 +3403,16 @@ it("dispatches readiness and an explicit manual dispatch without waiting", async
   try {
     await vi.advanceTimersByTimeAsync(15_000);
     expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
-    expect(writes[0]).toMatchObject({ head_sha: "sha-7", status: "in_progress" });
-    push("sha-8");
+    expect(writes[0]).toMatchObject({ head_sha: "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7", status: "in_progress" });
+    push("b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8");
     await vi.advanceTimersByTimeAsync(15_000);
     expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
-    expect(writes).toContainEqual(expect.objectContaining({ head_sha: "sha-8", status: "queued" }));
+    expect(writes).toContainEqual(expect.objectContaining({ head_sha: "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8", status: "queued" }));
     expect((await harness.behavior.runCli(["dispatch", "settling-review", "7"])).exitCode).toBe(0);
     expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(2);
     await vi.advanceTimersByTimeAsync(90_000);
     expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(2);
-    expect(writes.filter(write => write.head_sha === "sha-8")).toMatchObject([{ status: "queued" }]);
+    expect(writes.filter(write => write.head_sha === "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8")).toMatchObject([{ status: "queued" }]);
   } finally {
     service.controller.abort();
     await service.done;
@@ -3509,15 +3528,15 @@ it("retains a path-filtered wait when GitHub temporarily fails to list changed f
   try {
     expect((await harness.behavior.runCli(["rules", "edit", "settling-review", "--paths", "src/**"])).exitCode).toBe(0);
     await vi.advanceTimersByTimeAsync(15_000);
-    push("sha-8");
+    push("b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8");
     await vi.advanceTimersByTimeAsync(15_000);
     files = null;
     await vi.advanceTimersByTimeAsync(15_000);
-    expect(store.listRuns().filter(run => run.headSha === "sha-8")).toMatchObject([{ status: "waiting" }]);
+    expect(store.listRuns().filter(run => run.headSha === "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8")).toMatchObject([{ status: "waiting" }]);
     expect(writes.filter(write => write.endpoint === "repos/acme/widgets/check-runs/48")).toHaveLength(0);
     files = ["src/feature.ts"];
     await vi.advanceTimersByTimeAsync(45_000);
-    expect(store.listRuns().filter(run => run.headSha === "sha-8")).toMatchObject([{ status: "reviewing" }]);
+    expect(store.listRuns().filter(run => run.headSha === "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8")).toMatchObject([{ status: "reviewing" }]);
   } finally {
     service.controller.abort();
     await service.done;
@@ -3526,29 +3545,29 @@ it("retains a path-filtered wait when GitHub temporarily fails to list changed f
 });
 
 it("retires exactly the existing wait when admission discovers a newer head than the poll", async () => {
-  let currentHead = "sha-7";
+  let currentHead = "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7";
   const { bb, harness, push, writes } = await setupSettling(1, { detailHead: () => currentHead });
   const store = createStore(bb.storage.database() as never);
   const service = harness.behavior.runService("watcher");
   try {
     await vi.advanceTimersByTimeAsync(15_000);
-    push("sha-8");
-    currentHead = "sha-8";
+    push("b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8");
+    currentHead = "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8";
     await vi.advanceTimersByTimeAsync(60_000);
-    currentHead = "sha-9";
+    currentHead = "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9";
     await vi.advanceTimersByTimeAsync(15_000);
-    expect(store.listRuns().filter(run => run.headSha === "sha-8")).toMatchObject([
-      { status: "skipped", detail: "superseded by newer head sha-9", finishedAt: expect.any(Number) },
+    expect(store.listRuns().filter(run => run.headSha === "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8")).toMatchObject([
+      { status: "skipped", detail: "superseded by newer head c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9", finishedAt: expect.any(Number) },
     ]);
     expect(writes.filter(write => write.endpoint === "repos/acme/widgets/check-runs/48")).toMatchObject([
-      { status: "completed", conclusion: "neutral", output: { summary: expect.stringContaining("sha-9") } },
+      { status: "completed", conclusion: "neutral", output: { summary: expect.stringContaining("c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9") } },
     ]);
     await vi.advanceTimersByTimeAsync(15_000); // The repo list is still behind the single-PR lookup.
-    expect(store.listRuns().filter(run => run.headSha === "sha-8")).toHaveLength(1);
-    push("sha-9");
+    expect(store.listRuns().filter(run => run.headSha === "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8")).toHaveLength(1);
+    push("c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9");
     await vi.advanceTimersByTimeAsync(45_000);
     expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(2);
-    expect(store.listRuns().filter(run => run.headSha === "sha-9")).toMatchObject([{ status: "reviewing" }]);
+    expect(store.listRuns().filter(run => run.headSha === "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9")).toMatchObject([{ status: "reviewing" }]);
   } finally {
     service.controller.abort();
     await service.done;
@@ -3562,7 +3581,7 @@ it("closes a discarded queued check without claiming a review ran", async () => 
   const service = harness.behavior.runService("watcher");
   try {
     await vi.advanceTimersByTimeAsync(15_000);
-    push("sha-8");
+    push("b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8");
     await vi.advanceTimersByTimeAsync(15_000);
     open = false;
     await vi.advanceTimersByTimeAsync(15_000);
@@ -3582,7 +3601,7 @@ it("closes a discarded queued check without claiming a review ran", async () => 
 it("retries a failed stop of a superseded thread discovered during reload recovery", async () => {
   vi.useFakeTimers();
   stubGhLogin();
-  const detail = "superseded by newer head sha-8";
+  const detail = "superseded by newer head b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8";
   const { bb, harness, store } = await setup({ status: "cancelled", detail, threadId: null });
   const title = buildThreadTitle({
     runId: "run_1", rule: { name: "restraint-review", mode: "shadow" }, pullRequest: { number: 42 },
@@ -3611,9 +3630,9 @@ it("allows an operator to cancel an unfinished wait and close its queued check",
   const service = harness.behavior.runService("watcher");
   try {
     await vi.advanceTimersByTimeAsync(15_000);
-    push("sha-8");
+    push("b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8");
     await vi.advanceTimersByTimeAsync(15_000);
-    const waiting = store.listRuns().find(run => run.headSha === "sha-8")!;
+    const waiting = store.listRuns().find(run => run.headSha === "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8")!;
     expect((await harness.behavior.runCli(["runs", "cancel", waiting.id])).exitCode).toBe(0);
     await vi.advanceTimersByTimeAsync(75_000);
     expect(store.getRun(waiting.id)).toMatchObject({ status: "cancelled", threadId: null });
@@ -3644,14 +3663,14 @@ it("stops an older thread whose spawn finishes after supersession", async () => 
     await vi.advanceTimersByTimeAsync(15_000);
     const old = store.listRuns()[0]!;
     expect(old).toMatchObject({ status: "dispatched", threadId: null });
-    push("sha-8");
+    push("b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8");
     expect((await harness.behavior.runCli(["dispatch", "settling-review", "7"])).exitCode).toBe(0);
     expect(store.getRun(old.id)).toMatchObject({ status: "cancelled", threadId: null, finishedAt: null });
     releaseOldSpawn();
     await vi.advanceTimersByTimeAsync(0);
     expect(harness.inspection.sdk.callsTo("threads.stop")).toEqual([[{ threadId: "thr_late" }]]);
     expect(store.getRun(old.id)).toMatchObject({ status: "cancelled", threadId: "thr_late", finishedAt: expect.any(Number) });
-    expect(store.listRuns().filter(run => run.headSha === "sha-8")).toMatchObject([
+    expect(store.listRuns().filter(run => run.headSha === "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8")).toMatchObject([
       { status: "reviewing", threadId: "thr_replacement" },
     ]);
   } finally {
@@ -3670,9 +3689,10 @@ it("leaves a finished thread's verdict alone while it is being verified", async 
     const old = store.listRuns()[0]!;
     await harness.behavior.emitThreadEvent("thread.idle", {
       thread: makeThreadResponse({ id: old.threadId!, status: "idle" }),
-      lastAssistantText: "",
+      lastAssistantText: `🚨 **SLOP COP** 🚨 · \`settling-review\`\n\nReviewed.\n\n<!-- slopcop:rule=settling-review run=${old.id} sha=${old.headSha} kind=summary -->`,
     });
-    push("sha-8");
+    await vi.advanceTimersByTimeAsync(0);
+    push("b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8");
     await vi.advanceTimersByTimeAsync(1_000);
     expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(2);
     expect(store.getRun(old.id)?.status).toBe("reviewing");
@@ -3684,4 +3704,192 @@ it("leaves a finished thread's verdict alone while it is being verified", async 
     await service.done;
     await harness.lifecycle.dispose();
   }
+});
+
+describe("unattended reviews", () => {
+  const request = (id: string, threadId = THREAD_ID, payload: Record<string, unknown> = {}) => ({
+    id, threadId, status: "pending",
+    payload: { kind: "approval", availableDecisions: ["allow_once", "deny"], subject: { kind: "command", command: "git diff > /tmp/x" }, ...payload },
+  });
+  const reviewThread = (pluginId: string, overrides = {}) =>
+    makeThreadResponse({ id: THREAD_ID, status: "active", originPluginId: pluginId, ...overrides });
+
+  async function supervised(run: Partial<Run> = {}) {
+    vi.useFakeTimers();
+    stubGh();
+    const writes = stubCheckWrites();
+    const host = await setup(run);
+    const { sdk } = host.harness.inspection;
+    sdk.stub("threads.get", ({ threadId }) => reviewThread(host.bb.pluginId, { id: threadId }));
+    sdk.stub("threads.interactions.resolve", () => ({ ok: true }));
+    sdk.stub("threads.interactions.cancel", () => ({ ok: true }));
+    const announce = async (interaction: ReturnType<typeof request>, thread: unknown = reviewThread(host.bb.pluginId)) => {
+      await host.harness.behavior.emitThreadEvent("interaction.pending", { thread, interaction } as never);
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    return { ...host, sdk, writes, announce };
+  }
+
+  it("refuses an approval as soon as it is raised, and cancels a question", async () => {
+    const { harness, sdk, store, announce } = await supervised();
+    try {
+      await announce(request("pint_1"));
+      await announce(request("pint_2", THREAD_ID, { kind: "user_question", availableDecisions: undefined }));
+      expect(sdk.callsTo("threads.interactions.resolve")).toEqual([
+        [{ threadId: THREAD_ID, interactionId: "pint_1", resolution: { decision: "deny" } }],
+      ]);
+      expect(sdk.callsTo("threads.interactions.cancel")).toEqual([[{ threadId: THREAD_ID, interactionId: "pint_2" }]]);
+      expect(store.listRefusals(THREAD_ID)).toEqual(["approval: git diff > /tmp/x", "user question: git diff > /tmp/x"]);
+      expect(store.getRun("run_1")?.status).toBe("reviewing");
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("refuses a nested subagent's request and holds the review to it", async () => {
+    const { bb, harness, sdk, store, announce } = await supervised();
+    sdk.stub("threads.get", ({ threadId }) => threadId === "thr_child"
+      ? makeThreadResponse({ id: "thr_child", parentThreadId: THREAD_ID })
+      : reviewThread(bb.pluginId, { id: threadId }));
+    try {
+      await announce(request("pint_1", "thr_grandchild"), makeThreadResponse({ id: "thr_grandchild", parentThreadId: "thr_child" }));
+      expect(sdk.callsTo("threads.interactions.resolve")).toEqual([
+        [{ threadId: "thr_grandchild", interactionId: "pint_1", resolution: { decision: "deny" } }],
+      ]);
+      expect(store.listRefusals(THREAD_ID)).toHaveLength(1);
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("leaves requests of threads SlopCop did not start alone", async () => {
+    const { harness, sdk, announce } = await supervised();
+    try {
+      await announce(request("pint_1", "thr_mine"), makeThreadResponse({ id: "thr_mine" }));
+      expect(sdk.callsTo("threads.interactions.resolve")).toEqual([]);
+      expect(sdk.callsTo("threads.interactions.cancel")).toEqual([]);
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("sweeps up a request no event announced, in the review thread or a subagent", async () => {
+    const { harness, sdk } = await supervised();
+    let pending = [request("pint_1"), request("pint_2", "thr_child")];
+    sdk.stub("threads.experimental_listDescendants", () => ({ threads: [{ threadId: THREAD_ID, descendantIds: ["thr_child"] }] }));
+    sdk.stub("threads.interactions.list", ({ threadId }) => pending.filter(item => item.threadId === threadId));
+    sdk.stub("threads.interactions.resolve", ({ interactionId }) => {
+      pending = pending.filter(item => item.id !== interactionId);
+      return { ok: true };
+    });
+    const service = harness.behavior.runService("watcher");
+    try {
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(pending).toEqual([]);
+      expect(sdk.callsTo("threads.experimental_listDescendants")).toContainEqual([{ threadIds: [THREAD_ID], includeHidden: true }]);
+    } finally {
+      service.controller.abort();
+      await service.done;
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it.each([
+    { state: "still pending", status: "incomplete" },
+    { state: "already settled", status: "reviewing" },
+  ])("after a refusal BB rejects, treats a request that is $state as $status", async ({ state, status }) => {
+    const { harness, sdk, store, writes, announce } = await supervised({ mode: "live" });
+    sdk.stub("threads.interactions.resolve", () => { throw new Error("BB refused"); });
+    sdk.stub("threads.interactions.get", () => ({ ...request("pint_1"), status: state === "still pending" ? "pending" : "resolved" }));
+    try {
+      await announce(request("pint_1"));
+      expect(store.getRun("run_1")?.status).toBe(status);
+      expect(sdk.callsTo("threads.stop")).toHaveLength(status === "incomplete" ? 1 : 0);
+      if (status === "incomplete") {
+        expect(store.getRun("run_1")?.detail).toContain("a request could not be refused");
+        expect(writes.at(-1)).toMatchObject({ status: "completed", conclusion: "cancelled" });
+      }
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("ends a review at 15 minutes: incomplete, thread and subagents stopped, check completed", async () => {
+    const { harness, sdk, store, writes } = await supervised({ mode: "live" });
+    sdk.stub("threads.experimental_listDescendants", () => ({ threads: [{ threadId: THREAD_ID, descendantIds: ["thr_child"] }] }));
+    const service = harness.behavior.runService("watcher");
+    try {
+      await vi.advanceTimersByTimeAsync(14 * 60_000 + 45_000);
+      expect(store.getRun("run_1")?.status).toBe("reviewing");
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(store.getRun("run_1")).toMatchObject({
+        status: "incomplete", detail: "the review did not finish within 15 minutes", finishedAt: expect.any(Number),
+      });
+      expect(sdk.callsTo("threads.stop").map(([input]) => (input as { threadId: string }).threadId).sort()).toEqual(["thr_child", THREAD_ID].sort());
+      expect(sdk.callsTo("threads.archive")).toEqual([[{ threadId: THREAD_ID }]]);
+      expect(writes.at(-1)).toMatchObject({ status: "completed", conclusion: "cancelled" });
+
+      // A result that arrives late cannot replace the outcome.
+      await harness.behavior.emitThreadEvent("thread.idle", {
+        thread: makeThreadResponse({ id: THREAD_ID, status: "idle" }), lastAssistantText: "Clean.",
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(store.getRun("run_1")?.status).toBe("incomplete");
+    } finally {
+      service.controller.abort();
+      await service.done;
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("ends a review whose thread never finished starting, and stops the thread if it appears later", async () => {
+    vi.useFakeTimers();
+    stubGh();
+    const { bb, harness } = createFakePluginHost({ settings: { pollSeconds: 15 } });
+    const { sdk } = harness.inspection;
+    let finishSpawn!: () => void;
+    sdk.stub("threads.spawn", () => new Promise(resolve => {
+      finishSpawn = () => resolve(makeThreadResponse({ id: "thr_late" }));
+    }));
+    sdk.stub("threads.list", () => []);
+    sdk.stub("threads.stop", () => ({ ok: true }));
+    sdk.stub("threads.archive", () => ({ ok: true }));
+    await plugin(bb);
+    const store = createStore(bb.storage.database() as never);
+    const service = harness.behavior.runService("watcher");
+    try {
+      await harness.behavior.callRpc("saveRule", { id: null, rule: {
+        name: "review", repo: "acme/widgets", request: { projectId: "project", providerId: "codex", model: "test" },
+      } });
+      const dispatch = harness.behavior.runCli(["dispatch", "review", "7"]);
+      await vi.advanceTimersByTimeAsync(15 * 60_000 + 30_000);
+      expect(store.listRuns()).toMatchObject([{ status: "incomplete", detail: "the review did not finish within 15 minutes" }]);
+      finishSpawn();
+      await dispatch;
+      expect(sdk.callsTo("threads.stop")).toEqual([[{ threadId: "thr_late" }]]);
+      expect(sdk.callsTo("threads.archive")).toEqual([[{ threadId: "thr_late" }]]);
+      expect(store.listRuns()).toMatchObject([{ status: "incomplete" }]);
+    } finally {
+      service.controller.abort();
+      await service.done;
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("records a review that finished in time while SlopCop was not loaded", async () => {
+    const { harness, sdk, store } = await supervised({ startedAt: Date.now() - 3 * 60 * 60_000 });
+    sdk.stub("threads.get", () => makeThreadResponse({ id: THREAD_ID, status: "idle" }));
+    sdk.stub("threads.output", () => ({
+      output: "🚨 **SLOP COP** 🚨 · `restraint-review`\n\nNothing survives.\n\n<!-- slopcop:rule=restraint-review run=run_1 sha=abc123 kind=summary -->",
+    }));
+    const service = harness.behavior.runService("watcher");
+    try {
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(store.getRun("run_1")).toMatchObject({ status: "shadowed", finishedAt: expect.any(Number) });
+    } finally {
+      service.controller.abort();
+      await service.done;
+      await harness.lifecycle.dispose();
+    }
+  });
 });

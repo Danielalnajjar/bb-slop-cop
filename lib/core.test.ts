@@ -11,10 +11,9 @@ import {
 import {
   computeTriggers,
   evaluateRule,
-  isDangerousCombination,
-  isSevereCombination,
   isTrustedAuthor,
   matchGlob,
+  needsIsolation,
 } from "./matcher";
 import { buildPrompt, buildThreadTitle } from "./dispatch";
 import { collectPriorComments } from "./prior";
@@ -35,7 +34,7 @@ import type { GhClient, GhComment } from "./gh";
 import type { RunStatus } from "./types";
 import type { PullRequest, Rule } from "./types";
 import { resolveThreadSectionId } from "./sections";
-import { expandHome, homeRelative } from "./paths";
+import { expandHome } from "./paths";
 
 function makeRule(overrides: Partial<Rule> = {}): Rule {
   return {
@@ -113,12 +112,6 @@ describe("home-relative paths", () => {
     );
   });
 
-  it("renders only the backend's own home prefix for the worker", () => {
-    expect(homeRelative("/Users/daniel/.slopcop/slopcop-gh", "/Users/daniel")).toBe("~/.slopcop/slopcop-gh");
-    expect(homeRelative("/Users/daniel-other/gh", "/Users/daniel")).toBe("/Users/daniel-other/gh");
-    expect(homeRelative("/usr/local/bin/gh", "/Users/daniel")).toBe("/usr/local/bin/gh");
-  });
-
   it("leaves absolute and bare commands alone", () => {
     expect(expandHome("/usr/local/bin/slopcop-gh", home)).toBe(
       "/usr/local/bin/slopcop-gh",
@@ -134,7 +127,7 @@ describe("home-relative paths", () => {
   });
 });
 
-const fullReview = { trigger: "manual", previousVerifiedHead: null } as const;
+const fullReview = { trigger: "manual", previousVerifiedHead: null, fullPatchName: "slopcop-run_1.patch" } as const;
 
 describe("the pull request block", () => {
   const prompt = (files: { path: string }[]) =>
@@ -156,88 +149,41 @@ describe("the pull request block", () => {
   });
 });
 
-describe("bot posting command", () => {
-  const context = (ghCommand?: string) => ({
+describe("the reviewer's result contract", () => {
+  const context = (mode: "live" | "shadow" = "live") => ({
     ...fullReview,
-    rule: makeRule({ mode: "live" as const }),
+    rule: makeRule({ mode }),
     pullRequest: makePr(),
     runId: "run_1",
-    ghCommand,
   });
 
-  it("defaults to plain gh and adds no bot note", () => {
+  it.each(["live", "shadow"] as const)("gives a %s reviewer no way to post", (mode) => {
+    const prompt = buildPrompt(context(mode));
+    expect(prompt).toContain("## NO GITHUB WRITES");
+    expect(prompt).not.toContain("gh api repos/");
+    expect(prompt).not.toContain("slopcop-gh");
+  });
+
+  it("asks for line findings, off-diff findings and the summary marker in the final message", () => {
     const prompt = buildPrompt(context());
-    expect(prompt).toContain("Post with `gh`.");
-    expect(prompt).not.toContain("SlopCop identity");
-  });
-
-  it("routes writes through the configured wrapper", () => {
-    const prompt = buildPrompt(context("/home/me/.slopcop/slopcop-gh"));
-    expect(prompt).toContain(
-      "/home/me/.slopcop/slopcop-gh api repos/acme/checkout-api/pulls/482/comments",
-    );
-    expect(prompt).toContain("Plain `gh` is fine for reads.");
-    expect(prompt).not.toContain("Post with `gh`.");
-  });
-
-  it("changes only the wrapper path in the generated review instructions", () => {
-    const path = "/Users/daniel/.slopcop/slopcop-gh";
-    expect(buildPrompt(context(homeRelative(path, "/Users/daniel")))).toBe(
-      buildPrompt(context(path)).replaceAll(path, "~/.slopcop/slopcop-gh"),
-    );
-  });
-
-  it("treats a blank wrapper setting as unset", () => {
-    expect(buildPrompt(context("   "))).toContain("Post with `gh`.");
-  });
-
-  it("keeps plain string fields on -f and the file-read body on -F", () => {
-    const prompt = buildPrompt(context());
-    for (const field of [
-      "-f commit_id=a1b2c3d",
-      "-f path=FILE",
-      "-F line=LINE",
-      "-f side=RIGHT",
-      "-F body=@/tmp/slopcop-finding-N.md",
-    ]) {
-      expect(prompt).toContain(field);
-    }
-    expect(prompt).toContain("The body flag is `-F`, not `-f`");
-  });
-
-  it("uses the Conversation body only for findings the PR diff cannot anchor", () => {
-    const prompt = buildPrompt(context());
-    expect(prompt).toContain("api repos/acme/checkout-api/pulls/482/comments");
-    expect(prompt).toContain("-f commit_id=a1b2c3d");
+    expect(prompt).toContain("### Findings to post inline");
     expect(prompt).toContain("### Findings outside the PR diff");
-    expect(prompt).toContain("path:line");
-    expect(prompt).toContain("even if other findings were posted inline");
-    expect(prompt).toContain("an unresolved path or line is an\nanchor failure");
-  });
-
-  it("gives a live agent the findings and keeps the summary for SlopCop", () => {
-    const prompt = buildPrompt(context());
-    expect(prompt).toContain("LIVE MODE — POST EVERY FINDING");
-    expect(prompt).toContain("This rule is live.");
-    expect(prompt).toContain("posts the Conversation body from your final message");
-    expect(prompt).toContain("you never run `gh pr review`");
-    expect(prompt).toContain("If you have no findings at all, post nothing.");
-    expect(prompt).toContain("SlopCop posts that body to the PR.");
-    expect(prompt).not.toContain("pr review 482");
-    expect(prompt).not.toContain("--body-file");
-  });
-
-  it("makes live agents post bodies from files, never inline quotes", () => {
-    const prompt = buildPrompt(context());
-    expect(prompt).toContain("-F body=@/tmp/slopcop-finding-N.md");
-    // `gh api` expands `@FILE` only for `-F`; `-f` posts the path itself.
-    expect(prompt).not.toContain("-f body=");
-    expect(prompt).not.toContain("body='");
-    expect(prompt).not.toContain(" -b '");
-    expect(prompt).not.toContain("--request-changes");
+    expect(prompt).toContain("<!-- slopcop:rule=security-sweep run=run_1 sha=a1b2c3d kind=summary -->");
     expect(prompt).toContain("at most two short sentences");
-    expect(prompt).toContain("Do not put");
-    expect(prompt).toContain("trigger sequences");
+  });
+
+  it("names the attached full patch, or tells the reviewer to read an oversize one from Git", () => {
+    expect(buildPrompt(context())).toContain("The attached `slopcop-run_1.patch` must be readable");
+    const oversize = buildPrompt({ ...context(), fullPatchName: null });
+    expect(oversize).toContain("too large to attach");
+    expect(oversize).toContain("base-sha...a1b2c3d --");
+  });
+
+  it("says the review is unattended and how to end without evidence", () => {
+    const prompt = buildPrompt(context());
+    expect(prompt).toContain("refuses every approval request");
+    expect(prompt).toContain("Refused requests: required evidence read another way");
+    expect(prompt).toContain("Review incomplete: <what could not be read>");
   });
 
   it("lists this rule's earlier comments and tells the agent not to repeat them", () => {
@@ -262,15 +208,6 @@ describe("bot posting command", () => {
 
   it("omits the prior-comment block when there are none", () => {
     expect(buildPrompt(context())).not.toContain("ALREADY ON THIS PR");
-  });
-
-  it("never tells a shadow rule to post, wrapper or not", () => {
-    const prompt = buildPrompt({
-      ...context("/home/me/.slopcop/slopcop-gh"),
-      rule: makeRule({ mode: "shadow" }),
-    });
-    expect(prompt).toContain("DO NOT POST ANYTHING");
-    expect(prompt).not.toContain("slopcop-gh");
   });
 });
 
@@ -440,27 +377,14 @@ describe("author trust", () => {
     expect(result).toMatchObject({ blockedByTrust: true });
   });
 
-  it("treats 'anyone' as dangerous regardless of mode — none of BB's permission modes is read-only", () => {
-    const request = {
-      projectId: "p",
-      providerId: "claude",
-      model: "m",
-      permissionMode: "auto",
-      environment: null,
-      input: null,
-    };
-    const dangerous = makeRule({ authorTrust: "anyone", request });
-    expect(isDangerousCombination(dangerous)).toBe(true);
-    expect(isSevereCombination(dangerous)).toBe(false);
-    expect(
-      isSevereCombination({
-        ...dangerous,
-        request: { ...request, permissionMode: "full" },
-      }),
-    ).toBe(true);
-    expect(
-      isDangerousCombination({ ...dangerous, authorTrust: "write_access" }),
-    ).toBe(false);
+  it("never matches a rule for any author, whoever wrote the PR", () => {
+    const rule = makeRule({ authorTrust: "anyone" });
+    expect(needsIsolation(rule)).toBe(true);
+    expect(needsIsolation(makeRule({ authorTrust: "past_contributors" }))).toBe(false);
+    for (const authorAssociation of ["OWNER", "NONE"]) {
+      expect(evaluateRule(rule, makePr({ authorAssociation }), "ready_for_review"))
+        .toMatchObject({ matched: false, blockedByTrust: true, reason: expect.stringContaining("isolated disposable VM") });
+    }
   });
 });
 

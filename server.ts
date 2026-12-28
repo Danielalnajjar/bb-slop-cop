@@ -15,7 +15,7 @@ import { z } from "zod";
 import { createGhClient, type GhClient, type GhComment } from "./lib/gh";
 import { createStore, MIGRATIONS, SUPERSEDED_DETAIL, WAITING_CANCELLED_DETAIL, type ProvisionDispatchOptions, type Store } from "./lib/db";
 import { buildPrompt, buildThreadTitle, type DispatchContext } from "./lib/dispatch";
-import { buildReviewEnvironment, pinnedReviewEnvironment, resolveReviewMachine } from "./lib/review-input";
+import { buildReviewEnvironment, pinnedReviewEnvironment, resolveReviewMachine, type ReviewMachine } from "./lib/review-input";
 import {
   assertSha,
   buildCommitFinderPrompt,
@@ -71,18 +71,21 @@ import {
   RESOLVED_FINDINGS_HEADING,
   parseMarker,
 } from "./lib/marker";
+import { addOffDiffFindings, inlineCommentRequest, isAnchorFailure, takeInlineFindings } from "./lib/inline-findings";
+import { DEADLINE_DETAIL, describeRequest, REVIEW_DEADLINE_MS, splitRefusalAck, type PendingRequest } from "./lib/unattended";
 import { collectClosedFindings, collectPriorComments, type ClosedFinding } from "./lib/prior";
 import { CARRIED_SUFFIX, collectCarriedFindings, findSection, summaryFindings, uniqueFixClaims, type CarriedFinding } from "./lib/carry";
 import { hasBaselineEvidence, hasFixEvidence, snapshotFiles, snapshotTree } from "./lib/finding-evidence";
 import { markFixedComments } from "./lib/fixed-comments";
 import { resolveThreadSectionId } from "./lib/sections";
-import { expandHome, homeRelative } from "./lib/paths";
+import { expandHome } from "./lib/paths";
 import {
   computeTriggers,
   describeTrust,
   evaluateRule,
-  isDangerousCombination,
+  ISOLATION_REQUIRED,
   isTrustedAuthor,
+  needsIsolation,
 } from "./lib/matcher";
 import {
   incompleteReviewReason,
@@ -268,7 +271,7 @@ function newId(prefix: string): string {
 }
 
 function toRuleOutput(rule: Rule) {
-  return { ...rule, dangerous: isDangerousCombination(rule) };
+  return { ...rule, dangerous: needsIsolation(rule) };
 }
 
 export default async function plugin(bb: BbPluginApi) {
@@ -569,16 +572,7 @@ export default async function plugin(bb: BbPluginApi) {
       pollSeconds,
       maxConcurrent,
       maxProvisionsPerHost: maxConcurrentProvisionsPerHostSchema.parse(values.maxConcurrentProvisionsPerHost),
-      // One switch turns on bot mode. The backend client and the agent's write
-      // command must resolve to the same identity, or `verifyLive`'s
-      // account-based fallback would look for comments from the wrong login.
-      //
-      // `execFile` does not expand `~`, but the agent's shell does — and the
-      // two often run on different hosts with different home directories, so
-      // an absolute path cannot serve both. Render the own-home prefix as ~/
-      // for the worker and keep the expanded path for backend execution.
       ghPath: expandHome(botGhPath) || values.ghPath.trim() || "gh",
-      botGhPath: homeRelative(botGhPath),
       defaultThreadSection: values.defaultThreadSection.trim(),
     };
   };
@@ -667,6 +661,12 @@ export default async function plugin(bb: BbPluginApi) {
     options: Partial<ProvisionDispatchOptions> = {},
   ): Promise<{ runId: string; threadId: string | null }> {
     if (recoveringReviews !== undefined) await recoveringReviews;
+    // Force lifts matching, never this: nothing here may run a stranger's code.
+    if (needsIsolation(rule)) {
+      const skipped = recordSkip(rule, pullRequest, ISOLATION_REQUIRED);
+      announce();
+      return { runId: skipped.id, threadId: null };
+    }
     const { number: prNumber, headRefOid: headSha } = pullRequest;
     const trigger = options.trigger ?? "manual";
     const scope = { ruleId: rule.id, repo: rule.repo, prNumber, headSha };
@@ -1060,7 +1060,7 @@ export default async function plugin(bb: BbPluginApi) {
     pullRequest: PullRequest,
     reservation: Run,
     options: ProvisionDispatchOptions,
-    { botGhPath, defaultThreadSection, maxProvisionsPerHost }: Awaited<ReturnType<typeof readSettings>>,
+    { defaultThreadSection, maxProvisionsPerHost }: Awaited<ReturnType<typeof readSettings>>,
     promoted: boolean,
     prepared?: {
       baseRefOid: string | undefined;
@@ -1149,6 +1149,20 @@ export default async function plugin(bb: BbPluginApi) {
         buildReviewEnvironment(bb.sdk, rule.request!, reviewPullRequest),
       );
       const delta = prepared?.delta;
+      let files = options.reviewInputs?.files;
+      let fullPatch = options.reviewInputs?.fullPatch;
+      if (files === undefined) {
+        const range = await prepareReviewRange(rule, environment.machine, reviewPullRequest);
+        files = range.files;
+        // A follow-up reads its own patch, so the full one stays unattached.
+        if (delta == null && options.reviewInputs?.incremental === undefined && range.patchBase64 !== null) {
+          const clientFile = Buffer.from(range.patchBase64, "base64");
+          fullPatch = await waitForWork(() => bb.sdk.projects.attachments.upload({
+            projectId: rule.request!.projectId, filename: `slopcop-${runId}.patch`, clientFile, mimeType: "text/plain",
+          }));
+        }
+      }
+      reviewPullRequest.files = files.map(path => ({ path }));
       let incremental = options.reviewInputs?.incremental;
       if (delta?.kind === "oversize") {
         incremental = { tree: delta.tree, projectId: rule.request.projectId };
@@ -1167,15 +1181,15 @@ export default async function plugin(bb: BbPluginApi) {
       if (previousVerifiedHead !== reservation.previousVerifiedHead) {
         store.setPreviousVerifiedHead(runId, previousVerifiedHead);
       }
-      const patch = incremental?.patch;
+      const patch = incremental === undefined ? fullPatch : incremental.patch;
       const context: DispatchContext = {
         rule,
         pullRequest: reviewPullRequest,
         trigger,
         incremental: incremental && { tree: incremental.tree, patchName: incremental.patch?.name ?? null },
         previousVerifiedHead,
+        fullPatchName: fullPatch?.name ?? null,
         runId,
-        ghCommand: botGhPath,
         priorComments,
         carriedFindings,
         closedFindings,
@@ -1185,7 +1199,7 @@ export default async function plugin(bb: BbPluginApi) {
       const admitted = store.atomic(() => {
         if (hostId !== null && !store.canProvision(hostId, maxProvisionsPerHost)) {
           store.setProvisioning(runId, hostId, {
-            ...options, reviewInputs: { baseRefOid: reviewPullRequest.baseRefOid, previousVerifiedHead, incremental },
+            ...options, reviewInputs: { baseRefOid: reviewPullRequest.baseRefOid, previousVerifiedHead, files, fullPatch, incremental },
           });
           store.updateRun(runId, { status: "waiting", detail: PROVISION_CAPACITY_DETAIL });
           return false;
@@ -1194,6 +1208,8 @@ export default async function plugin(bb: BbPluginApi) {
         else if (wasQueued) store.clearProvisioning(runId);
         if (wasQueued) store.updateRun(runId, {
           status: "dispatched",
+          // Time spent queued does not count against the review's deadline.
+          startedAt: Date.now(),
           detail: options.forcedReason == null ? null : `forced past the gate — ${options.forcedReason}`,
         });
         return true;
@@ -1232,8 +1248,8 @@ export default async function plugin(bb: BbPluginApi) {
         else void observeProvisioningEnd(threadId);
       }
       pendingFinish.delete(threadId);
-      // `runs cancel` can finalize this run while it still has no thread. The
-      // cancellation stays; writing `reviewing` over it here would leave the
+      // `runs cancel` or the deadline can finalize this run while it still has
+      // no thread. That verdict stays; writing `reviewing` over it here would leave the
       // agent running with no event able to close the run again.
       const reserved = store.getRun(runId);
       if (reserved !== null && !isReviewInProgress(reserved)) {
@@ -1242,9 +1258,10 @@ export default async function plugin(bb: BbPluginApi) {
           await finalizeRun({ ...reserved, threadId });
         } else {
           await stopReviewThread(threadId);
+          await waitForWork(() => archiveReviewThread(bb, threadId));
         }
         bb.log.info(
-          `run ${runId} was cancelled before ${threadId} spawned; stopped it`,
+          `run ${runId} was ${reserved.status} before ${threadId} spawned; stopped it`,
         );
         return { runId, threadId };
       }
@@ -1263,7 +1280,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (store.getRun(runId)?.threadId === null) releaseProvision(runId);
       if (!stillExpected()) return { runId, threadId: null };
       store.updateRun(runId, {
-        status: preparingInputs ? "cancelled" : "failed",
+        status: preparingInputs ? "incomplete" : "failed",
         detail: error instanceof Error ? error.message : String(error),
         finishedAt: null,
       });
@@ -1271,6 +1288,24 @@ export default async function plugin(bb: BbPluginApi) {
       await finalizeRun(store.getRun(runId)!);
       return { runId, threadId: null };
     }
+  }
+
+  /**
+   * Fetches the exact head and base into the review machine's checkout and reads
+   * the PR's paths and patch there, before any thread starts. The same host call
+   * prepares commit reviews; anything it cannot confirm throws.
+   */
+  async function prepareReviewRange(
+    rule: Rule,
+    machine: ReviewMachine,
+    { headRefOid: head, baseRefOid: base }: PullRequest,
+  ): Promise<Extract<CommitPreparation, { kind: "ready" }>> {
+    const source = await reviewSource(rule.request!, machine);
+    const range = await reviewHost.call("prepareCommitReview", {
+      repo: rule.repo, sourcePath: source.path, head, base, prior: null, maxLines: 0,
+    }, { hostId: source.hostId, signal: watcherSignal, timeoutMs: PREPARE_COMMIT_REVIEW_TIMEOUT_MS });
+    if (range.kind === "refused") throw new Error(`could not prepare the review inputs: ${range.detail}`);
+    return range;
   }
 
   function newRun(rule: Rule, pullRequest: PullRequest, status: Run["status"], id = newId("run")): Run {
@@ -1660,7 +1695,7 @@ export default async function plugin(bb: BbPluginApi) {
           await discardProvisionWait(run, supersededBy(pullRequest.headRefOid), replacement);
           continue;
         }
-        if (!waiting.force) {
+        if (!waiting.force || needsIsolation(rule)) {
           if (!await hydrateFiles([rule], run.repo, pullRequest)) continue;
           const match = evaluateRule(rule, pullRequest, waiting.trigger, waiting);
           if (!match.matched) {
@@ -1980,6 +2015,10 @@ export default async function plugin(bb: BbPluginApi) {
         startedAt: run.startedAt,
         authenticatedLogin: ghLogin,
       });
+    const stillOpen = () => {
+      const current = store.getRun(run.id);
+      return current !== null && isReviewInProgress(current);
+    };
     const incompleteComments = async () => {
       try {
         const verified = await waitForWork(runVerify);
@@ -1991,8 +2030,20 @@ export default async function plugin(bb: BbPluginApi) {
       }
     };
     try {
-      const incomplete = incompleteReviewReason(finalMessage);
-      noVerdict ??= incomplete;
+      const readFinalMessage = (raw: string | null) => {
+        const { message, refusedEvidence } = readReviewMessage(threadId, raw);
+        finalMessage = message;
+        return incompleteReviewReason(message) ?? refusedEvidence;
+      };
+      const finishIncomplete = async (detail: string) => {
+        store.updateRun(run.id, { status: "incomplete", detail, finishedAt: null });
+        announce();
+        if (run.mode !== "live") return;
+        const comments = await incompleteComments();
+        store.replaceComments(run.id, comments);
+        store.updateRun(run.id, { commentCount: comments.length });
+        announce();
+      };
       // The thread ended, errored, was retired, or was cancelled before
       // producing anything to verify. That is `cancelled`, however it happened
       // and whenever SlopCop learned of it: `failed` belongs to a review that
@@ -2004,14 +2055,11 @@ export default async function plugin(bb: BbPluginApi) {
           finishedAt: null,
         });
         announce();
-        if (incomplete !== null && run.mode === "live") {
-          const comments = await incompleteComments();
-          store.replaceComments(run.id, comments);
-          store.updateRun(run.id, { commentCount: comments.length });
-          announce();
-        }
         return;
       }
+      // A recovered live run's message is read below, only if it is still needed.
+      const incomplete = recoverLiveOutput ? null : readFinalMessage(finalMessage);
+      if (incomplete !== null) return await finishIncomplete(incomplete);
 
       const result =
         run.mode === "shadow"
@@ -2025,58 +2073,63 @@ export default async function plugin(bb: BbPluginApi) {
               const hasMarkedSummary = (result: VerifyResult) => result.comments.some(
                 comment => comment.kind === "summary" && comment.attribution === "marker",
               );
-              let verified = await waitForWork(() => runVerify());
-              if (recoverLiveOutput && !hasMarkedSummary(verified)) {
+              const incompleteResult = async (detail: string) =>
+                ({ status: "incomplete" as const, detail, comments: await incompleteComments() });
+              const verified = await waitForWork(() => runVerify());
+              // Summaries are re-read here, not kept from dispatch, so a
+              // restarted or recovered run still accounts for every finding.
+              // An older run of this rule still publishing goes first, so its
+              // findings are in the history this run reads.
+              await waitForOlderFinalizers(run, threadId);
+              const read = await readCarry(run);
+              if (recoverLiveOutput && ownSummaryComment(run, read) === undefined) {
                 try {
                   finalMessage = (await waitForWork(() => bb.sdk.threads.output({ threadId }))).output;
                 } catch (error) {
                   watcherSignal?.throwIfAborted();
                   bb.log.warn(`could not read recovered run ${run.id}: ${error instanceof Error ? error.message : String(error)}`);
                 }
-                const incomplete = incompleteReviewReason(finalMessage);
-                if (incomplete !== null) {
-                  store.updateRun(run.id, { status: "cancelled", detail: incomplete, finishedAt: null });
-                  announce();
-                  return { status: "cancelled" as const, detail: incomplete, comments: await incompleteComments() };
-                }
-              }
-              // Summaries are re-read here, not kept from dispatch, so a
-              // restarted or recovered run still accounts for every finding.
-              // An older run of this rule still publishing goes first, so its
-              // findings are in the history this run reads.
-              await waitForOlderFinalizers(run, threadId);
-              const isFollowUp = run.previousVerifiedHead !== null;
-              const account = async () => {
-                const read = await readCarry(run);
-                return { read, summary: buildSummary(run, read, finalMessage) };
-              };
-              let { read, summary } = await account();
-              const mustPost = () => summary !== null && (summary.hasOffDiffFindings || summary.hasPreExistingFindings || read.carried.length > 0);
-              // Reads can lag a newly posted comment. Recheck before treating
-              // an empty review as final or publishing a missing body.
-              if (verified.status === "no_comment" || (mustPost() && !hasMarkedSummary(verified))) {
-                await sleep(4_000, watcherSignal);
-                verified = await waitForWork(() => runVerify());
-                ({ read, summary } = await account());
+                const incomplete = readFinalMessage(finalMessage);
+                if (incomplete !== null) return incompleteResult(incomplete);
               }
               if (hasMarkedSummary(verified)) {
-                if (read.carried.length === 0 && !isFollowUp &&
+                if (read.carried.length === 0 && run.previousVerifiedHead === null &&
                     !ownSummaryComment(run, read)?.body.includes(PRE_EXISTING_FINDINGS_HEADING)) return verified;
                 const amended = await amendPostedSummary(run, read, verified, () => waitForWork(() => runVerify()));
                 if (amended !== null) return amended;
                 if (read.carried.length === 0) return verified;
               }
-              summary = await checkedSummary(run, read, finalMessage);
-              if (summary === null) return verified;
-              if (!mustPost() && verified.comments.length > 0) return verified;
-              await waitForWork(() => gh.request(
-                "POST",
-                `repos/${run.repo}/issues/${run.prNumber}/comments`,
-                { body: summary.body },
-              ));
-              bb.log.info(`run ${run.id}: posted the ${summary.hasOffDiffFindings ? "off-diff findings" : "no-findings summary"}`);
+              const marker = parseMarker(finalMessage ?? "");
+              if (marker?.kind !== "summary" || !markerBelongsToRule(marker, run.ruleName)) {
+                return incompleteResult("the review ended without a usable final message");
+              }
+              const inline = takeInlineFindings(finalMessage!);
+              if (inline.unreadable) return incompleteResult("the final message's list of line findings could not be read");
+              const stale = await staleReviewReason(run);
+              if (stale !== null) return incompleteResult(stale);
+              const unanchored = await postInlineFindings(run, read, inline.findings, stillOpen);
+              if (!stillOpen()) return null;
+              const summary = await checkedSummary(run, read, addOffDiffFindings(inline.body, unanchored));
+              const summaryNeeded = summary !== null && (summary.hasOffDiffFindings || summary.hasPreExistingFindings ||
+                read.carried.length > 0 || inline.findings.length === 0);
+              if (!stillOpen()) return null;
+              if (summaryNeeded) {
+                await waitForWork(() => gh.request(
+                  "POST",
+                  `repos/${run.repo}/issues/${run.prNumber}/comments`,
+                  { body: summary.body },
+                ));
+                bb.log.info(`run ${run.id}: posted the ${summary.hasOffDiffFindings ? "off-diff findings" : "no-findings summary"}`);
+              }
+              const published = await waitForWork(() => runVerify());
+              // Reads can lag a newly posted comment.
+              const expected = inline.findings.length - unanchored.length + (summaryNeeded ? 1 : 0);
+              if (published.comments.length >= expected) return published;
+              await sleep(4_000, watcherSignal);
               return waitForWork(() => runVerify());
             })();
+      // The deadline or a newer head ended this run while it was publishing.
+      if (result === null || !stillOpen()) return;
 
       store.replaceComments(run.id, result.comments);
       store.updateRun(run.id, {
@@ -2092,7 +2145,7 @@ export default async function plugin(bb: BbPluginApi) {
     } catch (error) {
       watcherSignal?.throwIfAborted();
       const detail = error instanceof Error ? error.message : String(error);
-      store.updateRun(run.id, {
+      if (stillOpen()) store.updateRun(run.id, {
         status: "failed",
         detail,
         finishedAt: null,
@@ -2107,6 +2160,61 @@ export default async function plugin(bb: BbPluginApi) {
         await finalizeRun(selected);
       }
     }
+  }
+
+  /**
+   * The final message without the refusal statement. `refusedEvidence` is set
+   * when a request of this review was refused and the reviewer neither stated
+   * that it read the required evidence another way nor ended incomplete.
+   */
+  function readReviewMessage(threadId: string, raw: string | null): { message: string | null; refusedEvidence: string | null } {
+    const { acknowledged, message } = splitRefusalAck(raw);
+    const refused = store.listRefusals(threadId);
+    return {
+      message,
+      refusedEvidence: refused.length === 0 || acknowledged || incompleteReviewReason(message) !== null ? null
+        : `${refused.length} request(s) were refused and the review did not confirm it read the required evidence another way: ${refused[0]}`,
+    };
+  }
+
+  /** Why this run's findings no longer describe the PR, or null when its head and merge base are current. */
+  async function staleReviewReason(run: Run): Promise<string | null> {
+    const pullRequest = await waitForWork(() => gh.getPullRequest(run.repo, run.prNumber));
+    if (pullRequest.headRefOid !== run.headSha) {
+      // A rule that also listens for new commits picks the new head up itself.
+      const rule = store.getRule(run.ruleId);
+      if (rule !== null && !pullRequest.isClosed && !pullRequest.isDraft &&
+          rule.triggers.includes("ready_for_review") && !rule.triggers.includes("new_commits")) {
+        store.deferReview(rule.id, run.repo, run.prNumber, "ready_for_review", pullRequest.headRefOid, Date.now());
+      }
+      return `the PR head moved to ${pullRequest.headRefOid} during the review`;
+    }
+    const base = store.getReviewBase(run.id);
+    // A merged PR's base branch contains its head, so the comparison means nothing then.
+    if (base === null || pullRequest.isClosed) return null;
+    const current = await waitForWork(() => gh.resolveMergeBase(run.repo, pullRequest.baseRefName, run.headSha));
+    return current === base ? null : `the PR merge base moved from ${base} to ${current} during the review`;
+  }
+
+  /** Posts each line finding and returns those GitHub cannot anchor. Safe to repeat after an interrupted publish. */
+  async function postInlineFindings(
+    run: Run, read: CarryRead, findings: CarriedFinding[], stillOpen: () => boolean,
+  ): Promise<CarriedFinding[]> {
+    const unanchored: CarriedFinding[] = [];
+    for (const finding of findings) {
+      if (!stillOpen()) break;
+      const comment = inlineCommentRequest(finding, { rule: run.ruleName, run: run.id, sha: run.headSha });
+      if (read.inline.some(posted => posted.author === ghLogin && posted.path === comment.path &&
+          posted.body.trim() === comment.body)) continue;
+      try {
+        await waitForWork(() => gh.request("POST", `repos/${run.repo}/pulls/${run.prNumber}/comments`, comment));
+      } catch (error) {
+        watcherSignal?.throwIfAborted();
+        if (!isAnchorFailure(error)) throw error;
+        unanchored.push(finding);
+      }
+    }
+    return unanchored;
   }
 
   interface CarryRead {
@@ -2256,6 +2364,177 @@ export default async function plugin(bb: BbPluginApi) {
         : `run ${run.id}: edited the posted follow-up summary to strip non-must-fix notes`,
     );
     return reverify();
+  }
+
+  // --- unattended reviews ---------------------------------------------------
+  //
+  // Nobody answers a review thread. Every request it raises is refused as soon
+  // as BB announces it, and a sweep refuses any the event did not reach and ends
+  // reviews that are past their deadline. Neither waits for GitHub or polling.
+
+  const SUPERVISE_MS = 15_000;
+  const SUPERVISE_CALL_TIMEOUT_MS = 30_000;
+  /** How long past its deadline a finished thread may take to be recorded and published. */
+  const PUBLISH_GRACE_MS = 2 * 60_000;
+  const MAX_THREAD_DEPTH = 8;
+  const refusing = new Set<string>();
+  let watcherStartedAt = 0;
+
+  /** One BB call that cannot hold up the reviews after it. */
+  async function bounded<T>(work: () => PromiseLike<T>): Promise<T> {
+    const budget = createBoundedSignal(providerEnvDispose.signal, SUPERVISE_CALL_TIMEOUT_MS);
+    try {
+      return await raceWithAbort(work(), budget.signal);
+    } finally {
+      budget.dispose();
+    }
+  }
+
+  const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+  /** The review thread a request belongs to: the asking thread, or the ancestor SlopCop spawned. */
+  async function reviewThreadOf(thread: { id: string; originPluginId?: string | null; parentThreadId?: string | null }): Promise<string | null> {
+    let current = thread;
+    for (let depth = 0; depth < MAX_THREAD_DEPTH; depth += 1) {
+      if (current.originPluginId === bb.pluginId) return current.id;
+      const parent = current.parentThreadId;
+      if (parent == null) return null;
+      current = await bounded(() => bb.sdk.threads.get({ threadId: parent }));
+    }
+    return null;
+  }
+
+  async function refuseRequest(reviewThreadId: string, request: PendingRequest): Promise<void> {
+    if (request.status !== "pending" || refusing.has(request.id)) return;
+    refusing.add(request.id);
+    const target = { threadId: request.threadId, interactionId: request.id };
+    const description = describeRequest(request);
+    try {
+      // Recorded first, so a review that ends right after the refusal is still held to it.
+      store.recordRefusal({ interactionId: request.id, threadId: reviewThreadId, request: description });
+      if (request.payload.kind === "approval" && request.payload.availableDecisions?.includes("deny")) {
+        await bounded(() => bb.sdk.threads.interactions.resolve({ ...target, resolution: { decision: "deny" } }));
+      } else {
+        await bounded(() => bb.sdk.threads.interactions.cancel(target));
+      }
+      bb.log.info(`refused a request from review thread ${reviewThreadId}: ${description}`);
+    } catch (error) {
+      if (isPluginDisposing()) return;
+      const latest = await bounded(() => bb.sdk.threads.interactions.get(target)).catch(() => null);
+      if (latest !== null && latest.status !== "pending") return;
+      await endReviewIncomplete(reviewThreadId, `a request could not be refused (${messageOf(error)}): ${description}`);
+    } finally {
+      refusing.delete(request.id);
+    }
+  }
+
+  bb.events.on("interaction.pending", async ({ thread, interaction }) => {
+    try {
+      const reviewThreadId = await reviewThreadOf(thread);
+      if (reviewThreadId !== null) await refuseRequest(reviewThreadId, interaction as PendingRequest);
+    } catch (error) {
+      if (isPluginDisposing()) return;
+      bb.log.warn(`could not refuse a request on ${thread.id}: ${messageOf(error)}`);
+    }
+  });
+
+  async function reviewTree(threadId: string): Promise<string[]> {
+    try {
+      const { threads } = await bounded(() => bb.sdk.threads.experimental_listDescendants({
+        threadIds: [threadId], includeHidden: true,
+      }));
+      return [threadId, ...threads.flatMap(entry => entry.descendantIds)];
+    } catch (error) {
+      if (!isPluginDisposing()) bb.log.warn(`could not list the subagents of ${threadId}: ${messageOf(error)}`);
+      return [threadId];
+    }
+  }
+
+  async function stopReviewTree(threadId: string): Promise<void> {
+    await Promise.all((await reviewTree(threadId)).map(id =>
+      bounded(() => stopReviewThread(id)).catch(() => undefined)));
+  }
+
+  /** Stops a review thread and its subagents, then archives it, which retires its worktree. */
+  async function retireReviewThread(threadId: string): Promise<void> {
+    await stopReviewTree(threadId);
+    await bounded(() => archiveReviewThread(bb, threadId)).catch(() => undefined);
+  }
+
+  /** Records `incomplete` before anything is stopped, so the stop's own events cannot replace it. */
+  async function endRunIncomplete(run: Run, detail: string): Promise<void> {
+    const current = store.getRun(run.id);
+    if (current === null || !isReviewInProgress(current)) return;
+    store.updateRun(run.id, { status: "incomplete", detail, finishedAt: null });
+    inFlight.delete(run.id);
+    announce();
+    bb.log.warn(`run ${run.id} (${run.ruleName} #${run.prNumber}) -> incomplete: ${detail}`);
+    if (current.threadId !== null) await stopReviewTree(current.threadId);
+    // A spawn still in flight keeps its slot; startReview retires the thread it returns.
+    if (!spawning.has(run.id)) {
+      if (current.threadId === null) {
+        // A dispatch interrupted before binding may still have created the thread.
+        for (const orphan of await bounded(() => findDispatchedThreads(run)).catch(() => [])) await retireReviewThread(orphan);
+      }
+      releaseProvision(run.id);
+    }
+    // Completes the check and archives the thread, however long GitHub takes.
+    await bounded(() => finalizeRun(store.getRun(run.id)!));
+  }
+
+  async function endReviewIncomplete(threadId: string, detail: string): Promise<void> {
+    const commit = commitReviews.findByThread(threadId);
+    if (commit !== null) {
+      await endCommitReview(commit, detail);
+      return;
+    }
+    const run = store.findRunByThread(threadId);
+    if (run !== null) await endRunIncomplete(run, detail);
+    else await retireReviewThread(threadId);
+  }
+
+  /** Whether a review past its deadline should end now, rather than be recorded from its finished thread. */
+  async function isOverdue(threadId: string | null, startedAt: number): Promise<boolean> {
+    const deadline = startedAt + REVIEW_DEADLINE_MS;
+    if (Date.now() < deadline) return false;
+    // After a load, recovery first binds threads and publishes reviews that finished meanwhile.
+    if (threadId === null) return Date.now() >= watcherStartedAt + PUBLISH_GRACE_MS;
+    if (Date.now() >= Math.max(deadline, watcherStartedAt) + PUBLISH_GRACE_MS) return true;
+    if (finalizing.has(threadId)) return false;
+    const thread = await bounded(() => bb.sdk.threads.get({ threadId })).catch(() => null);
+    return thread === null || reviewThreadOutcome(thread).kind === "running";
+  }
+
+  async function superviseReview(threadId: string | null, startedAt: number, end: (detail: string) => Promise<void>): Promise<void> {
+    if (await isOverdue(threadId, startedAt)) {
+      await end(DEADLINE_DETAIL);
+      return;
+    }
+    if (threadId === null || finalizing.has(threadId)) return;
+    for (const id of await reviewTree(threadId)) {
+      const requests = await bounded(() => bb.sdk.threads.interactions.list({ threadId: id }));
+      for (const request of requests) await refuseRequest(threadId, request as PendingRequest);
+    }
+  }
+
+  async function superviseReviews(): Promise<void> {
+    const reviews = [
+      ...store.listUnfinishedRuns().filter(isReviewInProgress).map(run => ({
+        id: run.id, work: () => superviseReview(run.threadId, run.startedAt, detail => endRunIncomplete(run, detail)),
+      })),
+      ...commitReviews.listRunning().map(review => ({
+        id: review.id, work: () => superviseReview(review.threadId, review.startedAt, async detail => {
+          await endCommitReview(review, detail);
+        }),
+      })),
+    ];
+    await Promise.all(reviews.map(async ({ id, work }) => {
+      try {
+        await work();
+      } catch (error) {
+        if (!isPluginDisposing()) bb.log.warn(`could not supervise review ${id}: ${messageOf(error)}`);
+      }
+    }));
   }
 
   function finishRun(
@@ -2503,7 +2782,7 @@ export default async function plugin(bb: BbPluginApi) {
       let threadId = run.threadId;
       try {
         const superseded = run.detail?.startsWith(SUPERSEDED_DETAIL) === true;
-        if (threadId === null && run.status === "cancelled" &&
+        if (threadId === null && (run.status === "cancelled" || run.status === "incomplete") &&
             (superseded || (reserved.has(run.id) && run.detail !== "plugin stopped before dispatch completed"))) {
           // The old loader may have been stopped before spawn returned its ID.
           const matches = await findDispatchedThreads(run);
@@ -2744,6 +3023,11 @@ export default async function plugin(bb: BbPluginApi) {
       await cleanUpCommitThread(review.threadId, false);
     };
 
+    if (review.threadId !== null) {
+      const { message, refusedEvidence } = readReviewMessage(review.threadId, finalMessage);
+      finalMessage = message;
+      noVerdict ??= refusedEvidence;
+    }
     if (noVerdict !== null) {
       await finishAndClean({ status: "incomplete", detail: noVerdict, body: finalMessage });
       return;
@@ -2903,6 +3187,11 @@ export default async function plugin(bb: BbPluginApi) {
       bb.log.info(`commit review ${review.id}: ignoring late Turn-1 idle replay during repair grace window`);
       return;
     }
+    if (review.threadId !== null) {
+      const { message, refusedEvidence } = readReviewMessage(review.threadId, finalMessage);
+      finalMessage = message;
+      noVerdict ??= refusedEvidence;
+    }
     const prior = review.priorReviewId === null ? null : commitReviews.get(review.priorReviewId);
     let outcome: CommitReviewOutcome = noVerdict !== null
       ? { status: "incomplete", detail: noVerdict, body: finalMessage }
@@ -2993,10 +3282,22 @@ export default async function plugin(bb: BbPluginApi) {
     if (machine.type !== "existing") {
       throw new Error("commit reviews need the rule to run on an existing machine with a project checkout");
     }
+    return reviewSource(request, machine);
+  }
+
+  /** The project checkout to prepare in: the review machine's own, or the default one when BB creates the machine. */
+  async function reviewSource(
+    request: NonNullable<Rule["request"]>, machine: ReviewMachine,
+  ): Promise<{ hostId: string; path: string }> {
     const project = await waitForWork(() => bb.sdk.projects.get({ projectId: request.projectId }));
-    const source = project.sources.find(candidate => candidate.hostId === machine.hostId && candidate.path);
-    if (source?.path == null) throw new Error(`the project has no checkout on review machine ${machine.hostId}`);
-    return { hostId: machine.hostId, path: source.path };
+    const source = project.sources.find(candidate => candidate.path && candidate.hostId &&
+      (machine.type === "existing" ? candidate.hostId === machine.hostId : candidate.isDefault));
+    if (!source?.path || !source.hostId) {
+      throw new Error(machine.type === "existing"
+        ? `the project has no checkout on review machine ${machine.hostId}`
+        : "the project has no default checkout to prepare the review in");
+    }
+    return { hostId: source.hostId, path: source.path };
   }
 
   type CommitTarget = { headSha: string; baseSha: string; branch: string; changeKey: string; patchId: string | null; testGrowth?: string };
@@ -3023,6 +3324,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function startCommitReviewOnce(rule: Rule, target: CommitTarget): Promise<CommitReview> {
     if (!rule.enabled) throw new Error(`rule '${rule.name}' is disabled`);
+    if (needsIsolation(rule)) throw new Error(ISOLATION_REQUIRED);
     const request = rule.request;
     if (request === null) {
       throw new Error(`rule '${rule.name}' has no agent configuration — open it in the SlopCop panel and save it once`);
@@ -3247,21 +3549,32 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  /** Records the cancel before anything else can finish the review, then stops its thread. */
-  async function cancelCommitReview(review: CommitReview): Promise<CommitReview> {
-    const won = commitReviews.finish(review.id, { status: "incomplete", detail: "cancelled by caller", body: null }, {
+  /**
+   * Records `incomplete` before anything else can finish the review, then stops
+   * its thread. Returns false when the review already finished.
+   */
+  async function endCommitReview(review: CommitReview, detail: string): Promise<boolean> {
+    const won = commitReviews.finish(review.id, { status: "incomplete", detail, body: null }, {
       provider: review.provider,
       model: review.model,
       modelSource: review.modelSource,
     });
-    const current = commitReviews.get(review.id)!;
-    if (!won) throw new Error(`commit review ${review.id} already finished: ${current.status}`);
+    if (!won) return false;
     announce();
-    if (current.threadId !== null) await cleanUpCommitThread(current.threadId, true);
+    bb.log.info(`commit review ${review.id}: incomplete — ${detail}`);
+    const { threadId } = commitReviews.get(review.id)!;
+    if (threadId !== null) await retireReviewThread(threadId);
     else if (!commitStarting.has(review.id)) {
       // A start interrupted before binding may still have created the thread.
-      for (const orphan of await findCommitThreads(review.id)) await cleanUpCommitThread(orphan, true);
+      for (const orphan of await findCommitThreads(review.id)) await retireReviewThread(orphan);
     }
+    return true;
+  }
+
+  async function cancelCommitReview(review: CommitReview): Promise<CommitReview> {
+    const won = await endCommitReview(review, "cancelled by caller");
+    const current = commitReviews.get(review.id)!;
+    if (!won) throw new Error(`commit review ${review.id} already finished: ${current.status}`);
     return current;
   }
 
@@ -3601,9 +3914,9 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
     }
-    if (isDangerousCombination(rule)) {
+    if (needsIsolation(rule)) {
       bb.log.warn(
-        `rule '${rule.name}' reviews PRs from ANY author with a non-restricted permission mode — untrusted code will run with full access`,
+        `rule '${rule.name}' will not review anything: ${ISOLATION_REQUIRED}`,
       );
     }
     return rule;
@@ -3666,7 +3979,7 @@ export default async function plugin(bb: BbPluginApi) {
       });
       const run = store.getRun(dispatched.runId);
       const rejected = dispatched.threadId === null && run !== null &&
-        (run.status === "cancelled" || run.status === "failed" || run.status === "skipped" ||
+        (run.status === "cancelled" || run.status === "incomplete" || run.status === "failed" || run.status === "skipped" ||
           run.status === "no_pr_changes");
       return {
         ...dispatched,
@@ -4120,9 +4433,7 @@ export default async function plugin(bb: BbPluginApi) {
           const policyWarning = oldPolicy !== null && newPolicy !== oldPolicy && (activePriors?.reviews ?? 0) > 0
             ? `\nWARNING: changing '${rule.name}' changes its policy hash (${oldPolicy.slice(0, 8)} -> ${newPolicy.slice(0, 8)}), resetting ${activePriors!.changeKeys} active branch prior(s) (${activePriors!.reviews} recent verdict(s)) to full review on their next candidate.`
             : "";
-          const warning = isDangerousCombination(rule)
-            ? "\nWARNING: this rule reviews PRs from ANY author without a restricted permission mode."
-            : "";
+          const warning = needsIsolation(rule) ? `\nWARNING: this rule will not review anything: ${ISOLATION_REQUIRED}.` : "";
           const unconfigured =
             rule.request === null
               ? "\nNote: no agent configured yet — open the rule in the SlopCop panel and save it once before it can dispatch."
@@ -4356,8 +4667,8 @@ export default async function plugin(bb: BbPluginApi) {
                   ? `Queued ${rule.name} for #${prNumber}. head=${pullRequest.headRefOid} run=${dispatched.runId}: ${run.detail}`
                 : carriedFrom !== null
                   ? `Carried ${rule.name} for #${prNumber} (${rule.mode} mode). head=${pullRequest.headRefOid} from=${carriedFrom} run=${dispatched.runId}`
-                : run?.status === "failed"
-                  ? `Failed ${rule.name} for #${prNumber}. head=${pullRequest.headRefOid} run=${dispatched.runId}: ${run.detail ?? "unknown error"}`
+                : run?.status === "failed" || run?.status === "incomplete"
+                  ? `${run.status === "failed" ? "Failed" : "Incomplete"} ${rule.name} for #${prNumber}. head=${pullRequest.headRefOid} run=${dispatched.runId}: ${run.detail ?? "unknown error"}`
                 : `Dispatched ${rule.name} for #${prNumber} (${rule.mode} mode). head=${pullRequest.headRefOid} run=${dispatched.runId} thread=${dispatched.threadId ?? "none"}`,
           );
         }
@@ -4528,7 +4839,7 @@ export default async function plugin(bb: BbPluginApi) {
       // for GitHub, PR recovery or polling.
       const stopSweep = new AbortController();
       const sweepSignal = AbortSignal.any([signal, stopSweep.signal]);
-      const sweeping = (async () => {
+      const sweepingCommits = (async () => {
         while (!sweepSignal.aborted) {
           try {
             await sweepCommitReviews();
@@ -4539,6 +4850,16 @@ export default async function plugin(bb: BbPluginApi) {
           await sleep(COMMIT_SWEEP_MS, sweepSignal).catch(() => undefined);
         }
       })();
+      watcherStartedAt = Date.now();
+      const supervising = (async () => {
+        // The first wait lets recovery bind threads and publish finished reviews.
+        await sleep(SUPERVISE_MS, sweepSignal).catch(() => undefined);
+        while (!sweepSignal.aborted) {
+          await superviseReviews();
+          await sleep(SUPERVISE_MS, sweepSignal).catch(() => undefined);
+        }
+      })();
+      const sweeping = Promise.all([sweepingCommits, supervising]);
       try {
         const initial = await readSettings();
         gh = createGhClient(initial.ghPath);

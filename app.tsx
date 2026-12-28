@@ -91,6 +91,7 @@ const STATUS_TONE: Record<string, string> = {
   no_comment: "text-warning-text bg-surface-attention",
   skipped: "text-muted-foreground bg-surface-recessed",
   cancelled: "text-muted-foreground bg-surface-recessed",
+  incomplete: "text-warning-text bg-surface-attention",
   failed: "text-destructive-text bg-surface-destructive",
 };
 
@@ -244,7 +245,7 @@ function RulesList({
             </Chip>
             {rule.visibility === "hidden" ? <Chip>hidden threads</Chip> : null}
             {rule.dangerous ? (
-              <Chip tone="warn">⚠ untrusted code, full access</Chip>
+              <Chip tone="warn">⚠ never runs: needs an isolated VM</Chip>
             ) : null}
           </div>
           {rule.request === null ? (
@@ -430,8 +431,6 @@ function RuleEditor({
     return list;
   }, [pathGlobs, baseBranch]);
 
-  const dangerous = trust === "anyone" && mode === "live";
-
   const handleSubmit = useCallback(
     async (request: unknown) => {
       // Throwing keeps the composer draft intact, so a validation failure
@@ -585,10 +584,10 @@ function RuleEditor({
         </p>
         {trust === "anyone" ? (
           <p className="mt-2 rounded-md bg-surface-attention p-2 text-xs leading-relaxed">
-            <b className="text-warning-text">!</b> The agent will run{" "}
-            <code className="font-mono">gh pr checkout</code> on unvetted code
-            from strangers, and the diff itself can carry prompt injection. Pair
-            this with a restricted permission mode in the composer below.
+            <b className="text-warning-text">!</b> This rule will not review
+            anything. Code from strangers may only be reviewed in an isolated
+            disposable VM, which SlopCop cannot start yet, so it never runs on a
+            review machine in any permission mode.
           </p>
         ) : null}
       </div>
@@ -659,8 +658,8 @@ function RuleEditor({
             </button>
           ))}
         </div>
-        {dangerous ? (
-          <span className="text-xs text-warning-text">⚠ live + any author</span>
+        {trust === "anyone" ? (
+          <span className="text-xs text-warning-text">⚠ any author: never runs</span>
         ) : null}
         <span className="flex-1" />
         {rule !== null ? (
