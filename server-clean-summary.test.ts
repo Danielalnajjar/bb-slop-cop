@@ -7,11 +7,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { execFile, spawn } from "node:child_process";
-import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost } from "./test-support/fake-host";
 import plugin from "./server";
 import { createStore } from "./lib/db";
 import { createGhClient } from "./lib/gh";
 import { decorateBody } from "./lib/marker";
+import { REFUSAL_ACK } from "./lib/unattended";
 import type { Run } from "./lib/types";
 
 vi.mock("node:child_process", () => ({ execFile: vi.fn(), spawn: vi.fn() }));
@@ -19,7 +21,7 @@ vi.mock("node:child_process", () => ({ execFile: vi.fn(), spawn: vi.fn() }));
 const THREAD_ID = "thr_review";
 const RUN_ID = "run_1";
 
-const summaryBody = (run = RUN_ID, sha = "abc123") =>
+const summaryBody = (run = RUN_ID, sha = "abc1234567890abc1234567890abc1234567890a") =>
   decorateBody("Nothing survives the review.", "summary", {
     rule: "restraint-review",
     run,
@@ -36,7 +38,7 @@ function liveRun(): Run {
     prNumber: 42,
     prTitle: "Keep retries alive",
     prAuthor: "dana",
-    headSha: "abc123",
+    headSha: "abc1234567890abc1234567890abc1234567890a",
     status: "reviewing",
     mode: "live",
     detail: null,
@@ -60,6 +62,8 @@ let reviewComments: unknown[];
 /** Pull request reviews GitHub currently returns. */
 let reviews: { id: number; body: string }[];
 let openPullRequests: unknown[];
+let currentHead: string;
+let mergeBase: string;
 let commentReadError: Error | undefined;
 let deferCommentRead: boolean;
 let releaseCommentRead: (() => void) | undefined;
@@ -71,6 +75,8 @@ beforeEach(() => {
   reviewComments = [];
   reviews = [];
   openPullRequests = [];
+  currentHead = "abc1234567890abc1234567890abc1234567890a";
+  mergeBase = "7".repeat(40);
   commentReadError = undefined;
   deferCommentRead = false;
   releaseCommentRead = undefined;
@@ -87,7 +93,7 @@ beforeEach(() => {
       return undefined as never;
     }
     if (endpoint.includes("/compare/")) {
-      callback(null, "7777777777777777777777777777777777777777", "");
+      callback(null, mergeBase, "");
       return undefined as never;
     }
     if (endpoint.includes("pulls?")) {
@@ -95,14 +101,14 @@ beforeEach(() => {
       return undefined as never;
     }
     if (endpoint.includes("/contents/src/access.ts?ref=")) {
-      const guard = endpoint.endsWith("abc123") ? "if (!authorized) throw new Error();" : "loadRecord();";
+      const guard = endpoint.endsWith("abc1234567890abc1234567890abc1234567890a") ? "if (!authorized) throw new Error();" : "loadRecord();";
       callback(null, JSON.stringify({
         type: "file", encoding: "base64", content: Buffer.from("\n".repeat(31) + guard).toString("base64"),
       }), "");
       return undefined as never;
     }
     if (endpoint === "repos/acme/widgets/pulls/42") {
-      callback(null, JSON.stringify({ head: { sha: "abc123" }, state: "open" }), "");
+      callback(null, JSON.stringify({ head: { sha: currentHead }, base: { ref: "main" }, state: "open" }), "");
       return undefined as never;
     }
     if (endpoint.includes("/pulls/42/comments") && commentReadError !== undefined) {
@@ -191,7 +197,9 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-async function finishThreadWith(finalMessage: string | null, mode: "live" | "shadow" = "live") {
+async function finishThreadWith(
+  finalMessage: string | null, mode: "live" | "shadow" = "live", arrange?: (store: ReturnType<typeof createStore>) => void,
+) {
   vi.useFakeTimers();
   const { bb, harness } = createFakePluginHost();
   harness.inspection.sdk.stub("threads.queue.list", () => []);
@@ -199,6 +207,7 @@ async function finishThreadWith(finalMessage: string | null, mode: "live" | "sha
   await plugin(bb);
   const store = createStore(bb.storage.database() as never);
   store.insertRun({ ...liveRun(), mode });
+  arrange?.(store);
 
   await harness.behavior.emitThreadEvent("thread.idle", {
     thread: makeThreadResponse({ id: THREAD_ID, status: "idle" }),
@@ -231,16 +240,16 @@ it.each([true, false])("finishes a review with a body for GitHub-rejected anchor
   const gh = createGhClient("fake-slopcop-gh");
   const inlineEndpoint = "repos/acme/widgets/pulls/42/comments";
   const inlineBody = decorateBody("**Fix the changed line.**", "inline", {
-    rule: "restraint-review", run: RUN_ID, sha: "abc123", kind: "inline",
+    rule: "restraint-review", run: RUN_ID, sha: "abc1234567890abc1234567890abc1234567890a", kind: "inline",
   });
   if (hasInline) {
     await gh.request("POST", inlineEndpoint, {
-      commit_id: "abc123", path: "src/changed.ts", line: 10, side: "RIGHT", body: inlineBody,
+      commit_id: "abc1234567890abc1234567890abc1234567890a", path: "src/changed.ts", line: 10, side: "RIGHT", body: inlineBody,
     });
   }
   for (const [path, line] of [["src/reverted.ts", 32], ["src/changed.ts", 85]] as const) {
     await expect(gh.request("POST", inlineEndpoint, {
-      commit_id: "abc123", path, line, side: "RIGHT", body: inlineBody,
+      commit_id: "abc1234567890abc1234567890abc1234567890a", path, line, side: "RIGHT", body: inlineBody,
     })).rejects.toThrow("HTTP 422");
   }
 
@@ -250,9 +259,9 @@ it.each([true, false])("finishes a review with a body for GitHub-rejected anchor
     "- `src/reverted.ts:32` — **Restore scroll state.**",
     "- `src/changed.ts:85` — **Keep the fallback.**",
   ].join("\n"), "summary", {
-    rule: "restraint-review", run: RUN_ID, sha: "abc123", kind: "summary",
+    rule: "restraint-review", run: RUN_ID, sha: "abc1234567890abc1234567890abc1234567890a", kind: "summary",
   });
-  const staleMarker = body.replace(`run=${RUN_ID} sha=abc123`, "run=run_typo sha=wrong");
+  const staleMarker = body.replace(`run=${RUN_ID} sha=abc1234567890abc1234567890abc1234567890a`, "run=run_typo sha=wrong");
   const { store, harness } = await finishThreadWith(staleMarker);
   try {
     expect(writes.filter(write => write.endpoint.includes("/issues/42/comments"))).toEqual([
@@ -279,15 +288,15 @@ it.each([true, false])("posts a prefaced off-diff summary in normalized layout (
   const gh = createGhClient("fake-slopcop-gh");
   const inlineEndpoint = "repos/acme/widgets/pulls/42/comments";
   const inlineBody = decorateBody("**Fix the changed line.**", "inline", {
-    rule: "restraint-review", run: RUN_ID, sha: "abc123", kind: "inline",
+    rule: "restraint-review", run: RUN_ID, sha: "abc1234567890abc1234567890abc1234567890a", kind: "inline",
   });
   if (hasInline) {
     await gh.request("POST", inlineEndpoint, {
-      commit_id: "abc123", path: "src/changed.ts", line: 10, side: "RIGHT", body: inlineBody,
+      commit_id: "abc1234567890abc1234567890abc1234567890a", path: "src/changed.ts", line: 10, side: "RIGHT", body: inlineBody,
     });
   }
 
-  const markerFields = { rule: "restraint-review", run: RUN_ID, sha: "abc123", kind: "summary" } as const;
+  const markerFields = { rule: "restraint-review", run: RUN_ID, sha: "abc1234567890abc1234567890abc1234567890a", kind: "summary" } as const;
   const body = decorateBody([
     "Review complete.",
     "",
@@ -312,7 +321,7 @@ it.each([true, false])("posts a prefaced off-diff summary in normalized layout (
     "",
     "Review complete.",
   ].join("\n"), "summary", markerFields);
-  const staleMarker = body.replace(`run=${RUN_ID} sha=abc123`, "run=run_typo sha=wrong");
+  const staleMarker = body.replace(`run=${RUN_ID} sha=abc1234567890abc1234567890abc1234567890a`, "run=run_typo sha=wrong");
   const { store, harness } = await finishThreadWith(staleMarker);
   try {
     expect(writes.filter(write => write.endpoint.includes("/issues/42/comments"))).toEqual([
@@ -334,7 +343,7 @@ it.each(["live", "shadow"] as const)("keeps an incomplete %s input check unrevie
   const { store, harness } = await finishThreadWith(`Review incomplete: tracked files differ from captured head.\n${summaryBody()}`, mode);
   try {
     expect(store.findRunByThread(THREAD_ID)).toMatchObject({
-      status: "cancelled", detail: expect.stringContaining("tracked files differ"), commentCount: 0, finishedAt: expect.any(Number),
+      status: "incomplete", detail: expect.stringContaining("tracked files differ"), commentCount: 0, finishedAt: expect.any(Number),
     });
     expect(writes.filter(write => write.endpoint.includes("/issues/42/comments"))).toEqual([]);
     if (mode === "live") {
@@ -360,7 +369,7 @@ it("does not publish a recovered incomplete input check as a clean summary", asy
   const service = harness.behavior.runService("watcher");
   try {
     await vi.advanceTimersByTimeAsync(5_000);
-    expect(store.getRun(RUN_ID)).toMatchObject({ status: "cancelled", detail: expect.stringContaining("base is unavailable"), commentCount: 0, finishedAt: expect.any(Number) });
+    expect(store.getRun(RUN_ID)).toMatchObject({ status: "incomplete", detail: expect.stringContaining("base is unavailable"), commentCount: 0, finishedAt: expect.any(Number) });
     expect(writes.filter(write => write.endpoint.includes("/issues/42/comments"))).toEqual([]);
     expect(writes.find(write => write.endpoint.includes("check-runs"))?.body).toMatchObject({ conclusion: "cancelled" });
   } finally {
@@ -374,7 +383,7 @@ it.each(["live event", "reload"])("retains posted findings and re-review eligibi
   vi.useFakeTimers();
   reviewComments.push({
     id: 91, body: decorateBody("**Already-published issue.** This finding remains actionable.", "inline", {
-      rule: "restraint-review", run: RUN_ID, sha: "abc123", kind: "inline",
+      rule: "restraint-review", run: RUN_ID, sha: "abc1234567890abc1234567890abc1234567890a", kind: "inline",
     }),
     path: "lib/retry.ts", line: 12,
     html_url: "https://github.com/acme/widgets/pull/42#discussion_r91",
@@ -385,7 +394,7 @@ it.each(["live event", "reload"])("retains posted findings and re-review eligibi
   harness.inspection.sdk.stub("threads.archive", () => ({ ok: true }));
   harness.inspection.sdk.stub("threads.get", () => makeThreadResponse({ id: THREAD_ID, status: "idle" }));
   harness.inspection.sdk.stub("threads.output", () => ({ output: `Review incomplete: supporting files were unavailable.\n${summaryBody()}` }));
-  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", isDefault: true }] }));
+  harness.inspection.sdk.stub("projects.get", () => ({ sources: [{ hostId: "host_default", path: "/src/host_default", isDefault: true }] }));
   harness.inspection.sdk.stub("threads.spawn", () => makeThreadResponse({ id: "thr_retry", status: "starting" }));
   await plugin(bb);
   const store = createStore(bb.storage.database() as never);
@@ -406,7 +415,7 @@ it.each(["live event", "reload"])("retains posted findings and re-review eligibi
     }
     await vi.advanceTimersByTimeAsync(10_000);
     expect(await harness.behavior.callRpc("listRuns", {})).toMatchObject({ runs: [
-      { id: RUN_ID, status: "cancelled", commentCount: 1, finishedAt: expect.any(Number) },
+      { id: RUN_ID, status: "incomplete", commentCount: 1, finishedAt: expect.any(Number) },
     ] });
     expect(await harness.behavior.callRpc("getRunComments", { runId: RUN_ID })).toMatchObject({ comments: [
       { githubId: "91", path: "lib/retry.ts", line: 12, attribution: "marker" },
@@ -416,20 +425,20 @@ it.each(["live event", "reload"])("retains posted findings and re-review eligibi
       conclusion: "cancelled", output: { summary: expect.stringContaining("1 comment(s) recorded, review incomplete") },
     });
     store.markBootstrapped("acme/widgets", 1);
-    store.markSeen("acme/widgets", 42, "abc123", true, 1);
+    store.markSeen("acme/widgets", 42, "abc1234567890abc1234567890abc1234567890a", true, 1);
     openPullRequests = [{
       number: 42, title: "Ready again", draft: false,
-      head: { sha: "abc123" }, base: { ref: "main", sha: "base-sha" },
+      head: { sha: "abc1234567890abc1234567890abc1234567890a" }, base: { ref: "main", sha: "base-sha" },
       user: { login: "dana" }, author_association: "MEMBER", labels: [],
     }];
     if (service === undefined) service = harness.behavior.runService("watcher");
     await vi.advanceTimersByTimeAsync(15_000);
     expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
-    const retry = harness.inspection.sdk.callsTo("threads.spawn")[0]![0] as { prompt: string };
-    expect(retry.prompt).toContain("Already-published issue");
+    const retry = harness.inspection.sdk.callsTo("threads.spawn")[0]![0] as { input: { text: string }[] };
+    expect(retry.input[0]!.text).toContain("Already-published issue");
     expect(await harness.behavior.callRpc("listRuns", {})).toMatchObject({ runs: [
       { status: "reviewing", threadId: "thr_retry" },
-      { id: RUN_ID, status: "cancelled", commentCount: 1 },
+      { id: RUN_ID, status: "incomplete", commentCount: 1 },
     ] });
   } finally {
     service?.controller.abort();
@@ -438,11 +447,11 @@ it.each(["live event", "reload"])("retains posted findings and re-review eligibi
   }
 });
 
-it("keeps an explicit incomplete result cancelled when posted-comment verification is unavailable", async () => {
+it("keeps an explicit incomplete result when posted-comment verification is unavailable", async () => {
   commentReadError = new Error("comment verification unavailable");
   const { store, harness } = await finishThreadWith("Review incomplete: missing base history.");
   try {
-    expect(store.findRunByThread(THREAD_ID)).toMatchObject({ status: "cancelled", commentCount: 0, finishedAt: expect.any(Number) });
+    expect(store.findRunByThread(THREAD_ID)).toMatchObject({ status: "incomplete", commentCount: 0, finishedAt: expect.any(Number) });
     expect(writes.filter(write => write.endpoint.includes("/issues/42/comments"))).toEqual([]);
     expect(writes.find(write => write.endpoint.includes("check-runs"))?.body).toMatchObject({ conclusion: "cancelled" });
   } finally {
@@ -450,7 +459,7 @@ it("keeps an explicit incomplete result cancelled when posted-comment verificati
   }
 });
 
-it("records cancellation before waiting for incomplete-review comment bookkeeping", async () => {
+it("records incomplete before waiting for incomplete-review comment bookkeeping", async () => {
   vi.useFakeTimers();
   deferCommentRead = true;
   const { bb, harness } = createFakePluginHost();
@@ -467,13 +476,13 @@ it("records cancellation before waiting for incomplete-review comment bookkeepin
     await vi.advanceTimersByTimeAsync(0);
     expect(releaseCommentRead).toBeTypeOf("function");
     expect(await harness.behavior.callRpc("listRuns", {})).toMatchObject({ runs: [
-      { id: RUN_ID, status: "cancelled", finishedAt: null },
+      { id: RUN_ID, status: "incomplete", finishedAt: null },
     ] });
     releaseCommentRead!();
     releaseCommentRead = undefined;
     await vi.advanceTimersByTimeAsync(0);
     expect(await harness.behavior.callRpc("listRuns", {})).toMatchObject({ runs: [
-      { id: RUN_ID, status: "cancelled", finishedAt: expect.any(Number) },
+      { id: RUN_ID, status: "incomplete", finishedAt: expect.any(Number) },
     ] });
     expect(writes.filter(write => write.endpoint.includes("/issues/42/comments"))).toEqual([]);
   } finally {
@@ -483,32 +492,84 @@ it("records cancellation before waiting for incomplete-review comment bookkeepin
   }
 });
 
-it("posts no summary when the agent posted findings as line comments", async () => {
-  reviewComments.push({
-    id: 91,
-    body: decorateBody("Speculative retry layer.", "inline", {
-      rule: "restraint-review",
-      run: RUN_ID,
-      sha: "abc123",
-      kind: "inline",
-    }),
-    path: "lib/retry.ts",
-    line: 12,
-    html_url: "https://github.com/acme/widgets/pull/42#discussion_r91",
-    user: { login: "slopcop-bot" },
-    created_at: new Date(2_000).toISOString(),
-  });
+const INLINE = "### Findings to post inline";
+const RETRY_FINDING = "- `src/changed.ts:10` — **Speculative retry layer.** Drop it.";
+const summaryWith = (body: string) =>
+  decorateBody(body, "summary", { rule: "restraint-review", run: RUN_ID, sha: "abc1234567890abc1234567890abc1234567890a", kind: "summary" });
+const inlineComment = {
+  commit_id: "abc1234567890abc1234567890abc1234567890a", path: "src/changed.ts", line: 10, side: "RIGHT",
+  body: decorateBody("**Speculative retry layer.** Drop it.", "inline", {
+    rule: "restraint-review", run: RUN_ID, sha: "abc1234567890abc1234567890abc1234567890a", kind: "inline",
+  }),
+};
+const reviewWrites = () => writes.filter(write => !write.endpoint.includes("check-runs"));
 
-  const { store, harness } = await finishThreadWith(
-    "Posted 1 line comment: https://github.com/acme/widgets/pull/42#discussion_r91",
-  );
+it("posts the reviewer's line findings itself, and no summary when nothing else is left", async () => {
+  const { store, harness } = await finishThreadWith(summaryWith(`${INLINE}\n\n${RETRY_FINDING}`));
   try {
-    expect(
-      writes.filter((write) => write.endpoint.includes("/issues/42/comments")),
-    ).toEqual([]);
-    const run = store.findRunByThread(THREAD_ID);
-    expect(run?.status).toBe("commented");
-    expect(run?.commentCount).toBe(1);
+    expect(reviewWrites()).toEqual([{ endpoint: "repos/acme/widgets/pulls/42/comments", body: inlineComment }]);
+    expect(store.findRunByThread(THREAD_ID)).toMatchObject({ status: "commented", commentCount: 1 });
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+it("moves a line finding GitHub cannot anchor into the summary", async () => {
+  const outside = "- `src/reverted.ts:32` — **Restore scroll state.** It is gone.";
+  const { store, harness } = await finishThreadWith(summaryWith(`${INLINE}\n\n${RETRY_FINDING}\n${outside}`));
+  try {
+    expect(reviewWrites().map(write => write.endpoint)).toEqual([
+      "repos/acme/widgets/pulls/42/comments", "repos/acme/widgets/pulls/42/comments", "repos/acme/widgets/issues/42/comments",
+    ]);
+    expect(reviewWrites()[2]!.body).toEqual({ body: summaryWith(`### Findings outside the PR diff\n\n${outside}`) });
+    expect(store.findRunByThread(THREAD_ID)).toMatchObject({ status: "commented", commentCount: 2 });
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+it("does not post a line finding twice after an interrupted publish", async () => {
+  reviewComments.push({
+    id: 11, ...inlineComment, html_url: "https://github.com/acme/widgets/pull/42#discussion_r11",
+    user: { login: "slopcop-bot" }, created_at: new Date(2_000).toISOString(),
+  });
+  const { store, harness } = await finishThreadWith(summaryWith(`${INLINE}\n\n${RETRY_FINDING}`));
+  try {
+    expect(reviewWrites()).toEqual([]);
+    expect(store.findRunByThread(THREAD_ID)).toMatchObject({ status: "commented", commentCount: 1 });
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+it.each([
+  { name: "the head moved", message: summaryBody(), detail: "the PR head moved", arrange: () => { currentHead = "f".repeat(40); } },
+  { name: "the merge base moved", message: summaryBody(), detail: "the PR merge base moved",
+    arrange: (store: ReturnType<typeof createStore>) => store.setReviewBase(RUN_ID, "6".repeat(40)) },
+  { name: "a line finding has no location", message: summaryWith(`${INLINE}\n\n- **Fix this somewhere.**`), detail: "could not be read", arrange: () => {} },
+  { name: "there is no final message", message: null, detail: "without a usable final message", arrange: () => {} },
+])("ends incomplete and posts nothing when $name", async ({ message, detail, arrange }) => {
+  const { store, harness } = await finishThreadWith(message, "live", arrange);
+  try {
+    expect(reviewWrites()).toEqual([]);
+    expect(store.findRunByThread(THREAD_ID)).toMatchObject({
+      status: "incomplete", detail: expect.stringContaining(detail), commentCount: 0, finishedAt: expect.any(Number),
+    });
+    expect(writes.at(-1)?.body).toMatchObject({ status: "completed", conclusion: "cancelled" });
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+it.each([
+  { name: "without the statement", prefix: "", status: "incomplete", posts: 0 },
+  { name: "with the statement", prefix: `${REFUSAL_ACK}\n\n`, status: "commented", posts: 1 },
+])("holds a clean result to a refused request $name", async ({ prefix, status, posts }) => {
+  const { store, harness } = await finishThreadWith(`${prefix}${summaryBody()}`, "live", store =>
+    store.recordRefusal({ interactionId: "pint_1", threadId: THREAD_ID, request: "approval: git diff > /tmp/x" }));
+  try {
+    expect(store.findRunByThread(THREAD_ID)?.status).toBe(status);
+    expect(reviewWrites()).toEqual(posts === 0 ? [] : [{ endpoint: "repos/acme/widgets/issues/42/comments", body: { body: summaryBody() } }]);
   } finally {
     await harness.lifecycle.dispose();
   }
@@ -558,13 +619,13 @@ it("posts nothing for a marker of another kind or another rule", async () => {
     decorateBody("Speculative retry layer.", "inline", {
       rule: "restraint-review",
       run: RUN_ID,
-      sha: "abc123",
+      sha: "abc1234567890abc1234567890abc1234567890a",
       kind: "inline",
     }),
     decorateBody("Nothing survives the review.", "summary", {
       rule: "some-other-rule",
       run: RUN_ID,
-      sha: "abc123",
+      sha: "abc1234567890abc1234567890abc1234567890a",
       kind: "summary",
     }),
   ]) {
@@ -575,14 +636,14 @@ it("posts nothing for a marker of another kind or another rule", async () => {
           write.endpoint.includes("/issues/42/comments"),
         ),
       ).toEqual([]);
-      expect(store.findRunByThread(THREAD_ID)?.status).toBe("no_comment");
+      expect(store.findRunByThread(THREAD_ID)?.status).toBe("incomplete");
     } finally {
       await harness.lifecycle.dispose();
     }
   }
 });
 
-it("stays no_comment when nothing posted and the final message has no marker", async () => {
+it("ends incomplete when the final message has no marker", async () => {
   const { store, harness } = await finishThreadWith(
     "🚨 **SLOP COP** 🚨 · `restraint-review`\n\nClean, but the marker is gone.",
   );
@@ -590,7 +651,7 @@ it("stays no_comment when nothing posted and the final message has no marker", a
     expect(
       writes.filter((write) => write.endpoint.includes("/issues/42/comments")),
     ).toEqual([]);
-    expect(store.findRunByThread(THREAD_ID)?.status).toBe("no_comment");
+    expect(store.findRunByThread(THREAD_ID)?.status).toBe("incomplete");
   } finally {
     await harness.lifecycle.dispose();
   }
@@ -662,7 +723,7 @@ it("reconciles an already-posted live summary without fetching its transcript", 
 describe("carrying open off-diff findings", () => {
   const ACCESS = "- `src/access.ts:32` — **Restore the access check.** The guard was removed.";
   const SUFFIX = "_(carried forward without a re-check)_";
-  const fields = { rule: "restraint-review", run: RUN_ID, sha: "abc123", kind: "summary" } as const;
+  const fields = { rule: "restraint-review", run: RUN_ID, sha: "abc1234567890abc1234567890abc1234567890a", kind: "summary" } as const;
   const offDiff = (...items: string[]) => ["### Findings outside the PR diff", "", ...items].join("\n");
 
   /** Head A's summary, posted by an earlier run before this one started. */
@@ -678,7 +739,7 @@ describe("carrying open off-diff findings", () => {
 
   async function postInline() {
     await createGhClient("fake-slopcop-gh").request("POST", "repos/acme/widgets/pulls/42/comments", {
-      commit_id: "abc123", path: "src/changed.ts", line: 10, side: "RIGHT",
+      commit_id: "abc1234567890abc1234567890abc1234567890a", path: "src/changed.ts", line: 10, side: "RIGHT",
       body: decorateBody("**Fix the changed line.**", "inline", { ...fields, kind: "inline" }),
     });
   }
@@ -703,7 +764,7 @@ describe("carrying open off-diff findings", () => {
     priorSummary();
     await postInline();
     const body = decorateBody(
-      "### Resolved since the last review\n\n- `src/access.ts:32` — **Restore the access check.** Fixed: The restored guard at `abc123:src/access.ts:32` rejects unauthorized reads.",
+      "### Resolved since the last review\n\n- `src/access.ts:32` — **Restore the access check.** Fixed: The restored guard at `abc1234567890abc1234567890abc1234567890a:src/access.ts:32` rejects unauthorized reads.",
       "summary", fields,
     );
     const { store, harness } = await finishThreadWith(body);
@@ -715,10 +776,9 @@ describe("carrying open off-diff findings", () => {
     }
   });
 
-  it("writes the summary itself when the reviewer ended with only inline findings", async () => {
+  it("writes the summary for carried findings when the reviewer listed only line findings", async () => {
     priorSummary();
-    await postInline();
-    const { store, harness } = await finishThreadWith("Posted 1 finding: https://github.com/acme/widgets/pull/42#discussion_r11");
+    const { store, harness } = await finishThreadWith(summaryWith(`${INLINE}\n\n${RETRY_FINDING}`));
     try {
       expect(posted()).toEqual([{
         endpoint: "repos/acme/widgets/issues/42/comments",
@@ -816,7 +876,7 @@ describe("carrying open off-diff findings", () => {
     }
   });
 
-  it("posts nothing for a cancelled run with carried findings", async () => {
+  it("posts nothing for an incomplete run with carried findings", async () => {
     priorSummary();
     const { harness } = await finishThreadWith("Review incomplete: worktree is dirty.");
     try {
@@ -873,9 +933,9 @@ describe("carrying open off-diff findings", () => {
     }
   });
 
-  it("skips posting a notes-only follow-up summary when inline comments exist", async () => {
-    const withNotes = decorateBody("No other issues.\n\n**Follow-up notes**\n- `a.ts:1`: naming suggestion.", "summary", fields);
-    const { harness } = await finishFollowUp("b".repeat(40), withNotes, () => postInline());
+  it("skips posting a notes-only follow-up summary beside line findings", async () => {
+    const withNotes = decorateBody(`${INLINE}\n\n${RETRY_FINDING}\n\n**Follow-up notes**\n- \`a.ts:1\`: naming suggestion.`, "summary", fields);
+    const { harness } = await finishFollowUp("b".repeat(40), withNotes);
     try {
       expect(posted()).toEqual([]);
     } finally {

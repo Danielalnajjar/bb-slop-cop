@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
 import { commitMarker, createCommitReviewStore, type CommitReview } from "./lib/commit-review";
+import { REFUSAL_ACK } from "./lib/unattended";
 
 vi.mock("node:child_process", () => ({ execFile: vi.fn(), spawn: vi.fn() }));
 
@@ -84,6 +85,8 @@ async function setup(options: { tip?: string; prepare?: Prepare } = {}) {
   harness.inspection.sdk.stub("threads.stop", () => ({ ok: true }));
   harness.inspection.sdk.stub("threads.send", () => ({ ok: true }));
   harness.inspection.sdk.stub("threads.list", () => []);
+  harness.inspection.sdk.stub("threads.experimental_listDescendants", () => ({ threads: [] }));
+  harness.inspection.sdk.stub("threads.interactions.list", () => []);
   // The first review thread is THREAD; later ones are numbered.
   let spawned = 0;
   let latestThread = THREAD;
@@ -725,6 +728,84 @@ describe("commit reviews", () => {
       const waiting = t.cli("show", id, "--wait", "2", "--json");
       await vi.advanceTimersByTimeAsync(2_500);
       expect(JSON.parse((await waiting).stdout ?? "")).toMatchObject({ status: "running", verdict: null });
+    } finally {
+      await t.stop();
+    }
+  });
+});
+
+describe("unattended commit reviews", () => {
+  const announceRequest = async (t: Awaited<ReturnType<typeof setup>>) => {
+    t.harness.inspection.sdk.stub("threads.interactions.resolve", () => ({ ok: true }) as never);
+    await t.harness.behavior.emitThreadEvent("interaction.pending", {
+      thread: makeThreadResponse({ id: THREAD, originPluginId: t.bb.pluginId }),
+      interaction: { id: "pint_1", threadId: THREAD, status: "pending",
+        payload: { kind: "approval", availableDecisions: ["deny"], subject: { kind: "command", command: "git show" } } },
+    } as never);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.harness.inspection.sdk.callsTo("threads.interactions.resolve")).toEqual([
+      [{ threadId: THREAD, interactionId: "pint_1", resolution: { decision: "deny" } }],
+    ]);
+  };
+
+  it.each([
+    { name: "without the statement", prefix: "", status: "incomplete" },
+    { name: "with the statement", prefix: `${REFUSAL_ACK}\n\n`, status: "pass" },
+  ])("refuses a request and holds the pass to it $name", async ({ prefix, status }) => {
+    const t = await setup();
+    try {
+      const { id } = await t.start();
+      expect(t.promptOf(0)).toContain("## UNATTENDED RUN");
+      await announceRequest(t);
+      await t.idle(`${prefix}${verdict(id, "pass")}`);
+      expect(await t.show(id)).toMatchObject({
+        status, detail: status === "pass" ? null : expect.stringContaining("request(s) were refused"),
+      });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("ends a review at 15 minutes as incomplete and stops its thread", async () => {
+    const t = await setup();
+    try {
+      const { id } = await t.start();
+      await vi.advanceTimersByTimeAsync(14 * 60_000 + 45_000);
+      expect(await t.show(id)).toMatchObject({ status: "running" });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await t.show(id)).toMatchObject({ status: "incomplete", detail: "the review did not finish within 15 minutes" });
+      expect(t.harness.inspection.sdk.callsTo("threads.stop")).toEqual([[{ threadId: THREAD }]]);
+      await t.idle(verdict(id, "pass"));
+      expect(await t.show(id)).toMatchObject({ status: "incomplete" });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("gives the verifier only what is left of the finder's 15 minutes", async () => {
+    const t = await setup({ prepare: () => ({ ...READY, prepackBase64: PATCH }) });
+    try {
+      await t.harness.behavior.runCli(["rules", "edit", "pr-review", "--pipeline", "finder-verifier"]);
+      const { id } = await t.start();
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      await t.idle(JSON.stringify({ candidates: [{ file: "src/a.ts", line: 4, title: "Charge once", mechanism: "Retry twice", quote: "charge()" }] }));
+      expect(await t.show(id)).toMatchObject({ status: "running", stage: "verifier" });
+      await vi.advanceTimersByTimeAsync(5 * 60_000 + 15_000);
+      expect(await t.show(id)).toMatchObject({ status: "incomplete", detail: "the review did not finish within 15 minutes" });
+      expect(t.harness.inspection.sdk.callsTo("threads.stop")).toContainEqual([{ threadId: `${THREAD}_2` }]);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("does not start for a rule that reviews any author", async () => {
+    const t = await setup();
+    try {
+      expect((await t.harness.behavior.runCli(["rules", "edit", "pr-review", "--trust", "anyone"])).exitCode).toBe(0);
+      const refused = await t.cli(...t.startArgs());
+      expect(refused.exitCode).toBe(1);
+      expect(refused.stderr).toContain("isolated disposable VM");
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toEqual([]);
     } finally {
       await t.stop();
     }

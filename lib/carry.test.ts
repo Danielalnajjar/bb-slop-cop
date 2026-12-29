@@ -333,7 +333,7 @@ describe("the review prompt", () => {
   } as unknown as PullRequest;
   const base = {
     rule, pullRequest, runId: "run_2", trigger: "synchronize" as const, previousVerifiedHead: "a".repeat(40),
-    incremental: { tree: "t".repeat(40), patchName: "slopcop-run_2.patch" },
+    incremental: { tree: "t".repeat(40), patchName: "slopcop-run_2.patch" }, fullPatchName: null,
   };
 
   it("hands carried findings to an incremental reviewer with leave to read their paths", () => {
@@ -344,12 +344,12 @@ describe("the review prompt", () => {
     expect(prompt).toContain("Copy each finding's path and title exactly as given");
     expect(prompt).toContain('"path":"src/access.ts","line":32,"title":"Restore the access check"');
     expect(prompt).toContain(RESOLVED_FINDINGS_HEADING);
-    expect(prompt).toContain("always end with the\nConversation body above");
+    expect(prompt).toContain("list every carried\nfinding as still open or resolved");
   });
 
   it("adds no carried block or finishing rule without carried findings", () => {
     const prompt = buildPrompt(base);
     expect(prompt).not.toContain("OPEN FINDINGS");
-    expect(prompt).toContain("If all findings were posted inline and there is no Pre-existing list");
+    expect(prompt).not.toContain("earlier findings are carried into this review");
   });
 });

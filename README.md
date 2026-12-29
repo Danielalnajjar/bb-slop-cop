@@ -3,15 +3,15 @@
 A [BB](https://github.com/ymichael/bb) plugin that automatically reviews pull requests.
 
 Define **rules** — a name, a prompt, a repo, and some conditions — and SlopCop watches
-GitHub for PRs that match, dispatches a BB agent to review them, and posts the review
-with the `gh` CLI. Rules are configurable from a side panel or from the CLI, so other
+GitHub for PRs that match, dispatches a BB agent to review them, and posts what the
+agent found with the `gh` CLI. Rules are configurable from a side panel or from the CLI, so other
 BB agents can set them up for you.
 
 ```
 GitHub  ←(gh)—  watcher  →  rule matcher  →  dispatcher  →  BB agent
                    │                                          │
-             plugin SQLite  ←—— verified runs ——  findings by the agent,
-                                                   summary by SlopCop
+             plugin SQLite  ←—— verified runs ——  final message, which
+                                                   SlopCop checks and posts
 ```
 
 ## Install
@@ -80,10 +80,15 @@ Three decisions do most of the work.
 
 ### The trust gate stops it running strangers' code
 
-Each review requests a fresh BB `git-worktree` at the captured PR head. Managed
-repository setup runs there, so input preparation requires **write access**.
-The agent checks HEAD and tracked-file cleanliness before reading its review
-inputs. Whatever starts a review (a new commit, readiness, or a dispatch),
+Before a review thread starts, SlopCop pins its inputs: the PR head, the merge
+base, and, from Git in the review machine's checkout, the exact list of changed
+files and the full patch. It attaches the patch, up to 2 MiB; the reviewer reads
+a larger one from Git with the exact command it is given. Then it requests a
+fresh BB `git-worktree` at the captured head. Managed repository setup runs
+there, so input preparation requires **write access**. A review whose inputs
+cannot be prepared is `incomplete` and starts no thread. The agent checks HEAD
+and tracked-file cleanliness before reading its review inputs.
+Whatever starts a review (a new commit, readiness, or a dispatch),
 SlopCop confirms that the latest GitHub-verified head (a live review whose
 check succeeded) is an ancestor and that the merge base that review used is an
 ancestor of the current one, then merges the captured PR merge base into that
@@ -100,7 +105,7 @@ After a verified head, a run without an attached patch records why in its
 `scope` note and the plugin log: `oversize`, `host_unavailable`, `missing_base`,
 `git_error`, `history_changed`, `base_conflict`, `base_moved` or `forced`.
 A failed input check returns plain
-`Review incomplete: <reason>` and records a cancelled, unreviewed run, not a clean
+`Review incomplete: <reason>` and records an `incomplete` run, not a clean
 summary. Missing head objects fail provisioning rather than falling back to the
 owner's checkout. Setup hooks, include copying, and agent compliance remain limits;
 this is not a hermetic input-integrity receipt.
@@ -109,13 +114,60 @@ GitHub's `authorAssociation` is the signal, and its naming is a trap: **`CONTRIB
 means "has had a commit merged before", not write access.** A literal "contributors
 only" filter still runs on a drive-by who landed one typo fix a year ago. Only
 `OWNER` / `MEMBER` / `COLLABORATOR` imply write access, so only those are trusted by
-default. `--trust past_contributors` and `--trust anyone` change matching, but do not
-authorize managed setup for other associations; forced dispatch does not bypass
-this preparation boundary either.
+default. `--trust past_contributors` changes matching, but does not authorize managed
+setup for other associations; forced dispatch does not bypass this preparation
+boundary either. A `--trust anyone` rule reviews nothing at all: see
+[Rules for any author](#rules-for-any-author).
 
 Note that BB's permission modes are `full`, `auto`, and `accept-edits` — **none is
 read-only**. There is no "run the agent sandboxed" option, so the trust gate is the
 real protection rather than one layer of several.
+
+### Rules for any author
+
+A rule with `--trust anyone` can be saved, but it never starts a review on a
+review machine: not from polling, not with `--force`, not as a commit review, and
+in no permission mode, `accept-edits` included. Its runs are recorded as `skipped`
+with the reason. An agent that reads a stranger's code can be told by that code to
+run commands, and a review machine holds the owner's files, logins and network.
+
+Such a review needs an isolated virtual machine, which SlopCop cannot start yet.
+Before the block in `lib/matcher.ts` (`needsIsolation`) is lifted, the runner must
+provide all of these:
+
+- a fresh VM for each review, destroyed on every exit: finished, failed, timed out
+  or cancelled;
+- no secrets: no GitHub token, provider login, SSH agent or API key inside it;
+- no access to a host Mac: no shared folder, no socket, no route to it or the
+  private network;
+- no `git push` and no GitHub write: the VM receives the prepared source and patch
+  as files and returns only the reviewer's final message, which SlopCop treats as
+  untrusted text;
+- no general network. Model traffic goes through a separate relay outside the VM
+  that holds the credential, reaches only the model provider, and has its own
+  limits;
+- preparation on the trusted side that never runs the submitted repository's setup
+  hooks, Git hooks or filters.
+
+### Nobody is asked, and nothing runs for hours
+
+A review thread has no person watching it. SlopCop refuses every approval request
+and cancels every question as soon as a review thread or one of its subagents
+raises it, and every 15 seconds looks for any it was not told about. The refusal
+goes back to the agent, which must read the same evidence another way. If it did,
+its final message says so in the first line, which SlopCop removes; if that line is
+missing, the review is `incomplete`. A request SlopCop cannot refuse ends the
+review the same way.
+
+A review has 15 minutes from its start, including retries, a format repair and a
+finder-verifier's second stage. Time spent queued does not count. At the deadline
+SlopCop records `incomplete`, completes the check, and stops and archives the
+thread and stops its subagents. A thread that finished in time gets up to two more
+minutes for its result to be read and posted.
+
+An `incomplete` review never counts as a review of that head: it does not
+deduplicate a later one, is not a baseline for an incremental review, and its check
+conclusion is `cancelled`.
 
 ### Comments are identifiable, and verified against GitHub
 
@@ -128,19 +180,24 @@ wrote it, plus a hidden marker so SlopCop can find its own comments later:
 <!-- slopcop:rule=security-sweep run=run_01J7X sha=a1b2c3d kind=inline -->
 ```
 
-The agent posts line comments where GitHub can anchor them. If a finding's
-file or line is outside the current PR diff, the agent returns it with its
-path and line in the final message. SlopCop posts those findings together in
-one Conversation comment (`kind=summary`), even when the review also posted
-inline. The same body format carries the clean summary when there are no
-findings. A live agent never runs `gh pr review`. Later reviews receive the
-rule's prior inline comments so they do not open duplicate threads.
+Only SlopCop publishes a review. The agent is told not to write to GitHub, which is an
+instruction and not a sandbox. Its final message is its whole result: line
+findings under `### Findings to post inline`, findings on lines outside the PR
+diff under `### Findings outside the PR diff`, and the marker. Before posting,
+SlopCop reads the PR again: if its head or merge base moved during the review, it
+posts nothing and the run is `incomplete`. Otherwise it posts each line finding as
+its own comment at the reviewed head, moves any that GitHub cannot anchor into the
+off-diff list, and posts one Conversation comment (`kind=summary`) for off-diff
+findings or a clean result. A publish interrupted by a restart continues without
+posting a comment twice. A message without the marker, or with a line finding that
+has no readable location, is `incomplete`. Later reviews receive the rule's prior
+inline comments so they do not open duplicate threads.
 
 When the review thread finishes, SlopCop **does not trust the agent's transcript**. It
 polls GitHub's three separate comment surfaces (issue comments, inline review comments,
-review bodies) and matches on the marker. A run that claims success but posted nothing
+review bodies) and matches on the marker. A run whose comments do not appear there
 is reported as `no_comment`, not as a success. If the header is present but the marker
-is missing, the comment is still attributed — and flagged as prompt drift. Every rule
+is missing, the comment is still attributed, and flagged as prompt drift. Every rule
 posts from the same account, so a body whose marker names a different rule, or that
 has no marker and whose header names another rule on the repo, is never counted as this
 run's. For the same reason, two rules cannot share a name. A body whose marker names
@@ -157,9 +214,9 @@ change can be dry-run before it is ever visible to your team.
 
 By default SlopCop reads and posts as whoever `gh` is logged in as — you. Point the
 `botGhPath` setting at a wrapper that exports a bot `GH_TOKEN` and execs `gh`, and the
-poller, the verifier, and the spawned review agent all switch to that identity. Your own
-`gh` login is untouched, because the token never leaves the wrapper's process tree. The
-agent is told the command name, never a token.
+poller, the verifier, and every comment SlopCop posts switch to that identity. Your own
+`gh` login is untouched, because the token never leaves the wrapper's process tree.
+Review agents never use the wrapper, and review machines do not need it.
 
 `scripts/slopcop-gh` is that wrapper for a GitHub App. It mints an installation token,
 caches it in `~/.slopcop/token.cache.json` until ten minutes before expiry, and execs
@@ -220,8 +277,9 @@ Two consequences worth knowing:
 
 - Comments post as `your-app[bot]`, so `--request-changes` now works on your own PRs.
   GitHub blocks that only when the reviewer is the PR author.
-- The agent runs as your Unix user, so it can read the key if it tries. A separate OS
-  user or a container is the only real isolation.
+- On the machine that runs the plugin, an agent runs as your Unix user, so it can read
+  the key if it tries. Pin review rules to another machine, or keep the key under a
+  separate OS user.
 
 ## Commands
 
@@ -235,7 +293,7 @@ Two consequences worth knowing:
 | `bb slopcop runs [--rule <r>] [--limit N]` | Recent runs |
 | `bb slopcop runs cancel <run-id>` | Cancel an unfinished run and stop its review thread if it started |
 | `bb slopcop show [run-id]` | A run and the review body it produced |
-| `bb slopcop verify [run-id]` | Re-check a finished live run against GitHub and complete its merge-box check (not a cancelled one: a verdict would dedupe the PR away from its re-review) |
+| `bb slopcop verify [run-id]` | Re-check a finished live run against GitHub and complete its merge-box check (not a cancelled or incomplete one: a verdict would dedupe the PR away from its re-review) |
 | `bb slopcop status` | gh auth, watched repos, poll interval |
 | `bb slopcop commit-review start\|show\|cancel\|list` | Review an exact commit candidate with no pull request — see [Commit reviews](#commit-reviews) |
 
@@ -258,7 +316,7 @@ or a previous head was skipped or cancelled because it was superseded.
 | `repo` | One `owner/repo` per rule |
 | `triggers` | `ready_for_review`, `new_commits` |
 | `conditions` | Changed paths, base branch, labels, author, title regex, diff size — ANDed |
-| `authorTrust` | `write_access` (default), `past_contributors`, `anyone` |
+| `authorTrust` | `write_access` (default), `past_contributors`, `anyone` (saved, but [never runs](#rules-for-any-author)) |
 | `mode` | `shadow` (default) or `live` |
 | `dedupe` | `once_per_pr` (default) or `once_per_head_sha` |
 | `settleMinutes` | Whole minutes a head must stay unchanged before a `new_commits` review; defaults to `0` (no wait) |
@@ -285,6 +343,9 @@ without posting) · `no_pr_changes` (the pinned PR-owned patch was empty; no
 thread dispatched) · `waiting` (head is settling or waiting for capacity after
 settling) · `skipped` (not dispatched, e.g. blocked by the trust gate or
 superseded while waiting) ·
+`incomplete` (required evidence was missing: inputs could not be prepared or
+read, a request was refused, the 15 minutes ran out, the head or base moved, or
+the final message was unusable) ·
 `cancelled` (the thread ended, errored, was retired, or was cancelled before
 the review reached a verdict) · `failed` (the review ran and its own result or
 posting failed).
@@ -306,7 +367,7 @@ again. Under `once_per_pr`, any run counts as the PR's one review. A duplicate
 attempt records a `skipped` run naming the winner; it never starts a second
 thread.
 `--force` (or panel dispatch with `force`) bypasses dedupe as well as the rule
-matcher. Cancelled and failed runs do not prevent a later attempt.
+matcher. Cancelled, incomplete and failed runs do not prevent a later attempt.
 
 Thread lifecycle events are process-local, so a review thread that ended while
 the plugin was not loaded has no event left to fire. The watcher reconciles
@@ -359,58 +420,6 @@ Two things worth knowing before changing storage or GitHub reads:
   skipped.
 - **`gh pr list --json` has no `authorAssociation` field.** It only exists in the REST
   API, which is why all PR reads go through `gh api`.
-
-### Review workers on WSL and the Pro
-
-The active bot key and `app.json` live on bb-vm. On WSL and Pro review machines,
-`scripts/slopcop-gh-forward` is a credential-free replacement command: it sends
-argv as a JSON array, stdin, and local `gh api -F/--field`, `--input`, or
-`--body-file` file contents through the existing BB terminal route to
-`host_zux7fchqar`. bb-vm invokes its signing wrapper; encoded result pipes
-preserve stdout, stderr and its exit code despite the terminal's PTY.
-
-The plugin does not install its bot wrapper automatically. Install the
-forwarding script from this checkout on WSL and the Pro as the local user,
-without sudo:
-
-```sh
-scripts/install-slopcop-gh-forward
-```
-
-It installs only `$HOME/.slopcop/slopcop-gh`, owned by the local user. The Pro
-key, config and cache remain untouched for the seven-day rollback window.
-The plugin renders a
-configured path under its own home as `~/.slopcop/slopcop-gh` in reviewer
-instructions while retaining the expanded server path for backend calls. Other
-absolute command paths remain unchanged. Rule prompts and review criteria are
-not rewritten. Deploying this plugin change requires the operator's reload;
-installing the forwarding script does not.
-
-Do not run this installer on bb-vm: it must retain its signing wrapper. Never
-copy `app.json`, the private key or token cache to review machines. The installed
-command uses each machine's own Node and BB CLI. It accepts the review command families `api`, `pr`, `issue`, and `slopcop-login`;
-credential, alias and extension commands are rejected rather than exposing the
-server's credential through commands such as `gh auth token`.
-
-Check the actual route on each review machine:
-
-```sh
-~/.slopcop/slopcop-gh slopcop-login
-```
-
-For shadow proof without posting, set `SLOPCOP_FORWARD_DRY_RUN=1` for a single
-invocation with the shadow's body file and intended posting arguments. bb-vm
-reconstructs the files and returns their encoded contents but does not invoke
-the bot wrapper. Remove the variable for ordinary use. Do not put dry-run mode
-in the installed environment or count it as live posting proof.
-
-A transport error, a truncated or malformed reply, or an incomplete remote
-command exits nonzero. Do not automatically retry an ambiguous post: inspect
-the terminal ID reported by BB and verify GitHub first. This forwards only
-noninteractive commands; BB's argv transport is subject to OS argument-size
-limits. Credentials never travel to review machines. The BB terminal route is
-general machine command access, not a per-PR authorization boundary.
-
 
 ## Commit reviews
 
@@ -547,7 +556,8 @@ before recording `incomplete`.
 
 Anything else is `incomplete`, with the reason in `detail`: a failed input
 check, a missing or malformed result, a path not listed, a failed, archived or
-deleted thread, a thread that never started, or a cancel. The first terminal
+deleted thread, a thread that never started, a refused request the reviewer did not
+read around, the 15-minute deadline, or a cancel. The first terminal
 status wins, so a late pass never overwrites a cancel.
 
 A follow-up settles each earlier finding as `- <id> — resolved — <reason>` or

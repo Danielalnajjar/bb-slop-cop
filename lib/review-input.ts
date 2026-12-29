@@ -34,10 +34,12 @@ type EnvironmentInput = Extract<Parameters<BbPluginApi["sdk"]["threads"]["spawn"
   type: "provider";
 }> & { machine: z.infer<typeof machineSchema> };
 
+export type ReviewMachine = EnvironmentInput["machine"];
+
 export async function resolveReviewMachine(
   sdk: BbPluginApi["sdk"],
   request: ThreadRequest,
-): Promise<EnvironmentInput["machine"]> {
+): Promise<ReviewMachine> {
   const selection = environmentSchema.safeParse(
     request.environment === undefined ? { type: "project-default" } : request.environment,
   );
@@ -82,14 +84,15 @@ export async function buildReviewEnvironment(
   if (!pullRequest.headRefOid || !pullRequest.baseRefOid) {
     throw new Error("review input preparation requires captured head and base SHAs");
   }
-  // The provider fetches a named `<remote>/<branch>` before `worktree add`,
-  // but not a bare SHA, so a head pushed from another machine was an invalid
-  // reference until something else fetched it. The prompt's input check still
+  const machine = await resolveReviewMachine(sdk, request);
+  // Preparation fetches the exact head into an existing machine's checkout
+  // first. On a new machine only the provider can fetch, and it fetches a named
+  // `<remote>/<branch>` but not a bare SHA; the prompt's input check still
   // requires HEAD to equal the captured SHA. A fork's branch is not on origin.
-  const name = pullRequest.isCrossRepository || pullRequest.headRefName === ""
+  const name = machine.type === "existing" || pullRequest.isCrossRepository || pullRequest.headRefName === ""
     ? pullRequest.headRefOid
     : `origin/${pullRequest.headRefName}`;
-  return pinnedReviewEnvironment(sdk, request, name);
+  return worktreeFrom(name, machine);
 }
 
 /** A fresh built-in worktree started from `startPoint` on the rule's machine. */
@@ -98,7 +101,10 @@ export async function pinnedReviewEnvironment(
   request: ThreadRequest,
   startPoint: string,
 ): Promise<EnvironmentInput> {
-  const machine = await resolveReviewMachine(sdk, request);
+  return worktreeFrom(startPoint, await resolveReviewMachine(sdk, request));
+}
+
+function worktreeFrom(startPoint: string, machine: ReviewMachine): EnvironmentInput {
   return {
     type: "provider",
     environmentProviderId: "git-worktree",

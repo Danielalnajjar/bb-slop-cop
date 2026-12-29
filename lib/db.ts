@@ -202,11 +202,21 @@ export const MIGRATIONS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_runs_unfinished ON runs(finished_at, status) WHERE finished_at IS NULL`,
   `CREATE INDEX IF NOT EXISTS idx_review_provisioning_active ON review_provisioning(run_id) WHERE waiting_options IS NULL`,
   `CREATE INDEX IF NOT EXISTS idx_commit_reviews_running ON commit_reviews(status) WHERE status = 'running'`,
+  `CREATE TABLE IF NOT EXISTS review_refusals (
+     interaction_id TEXT PRIMARY KEY,
+     thread_id TEXT NOT NULL,
+     request TEXT NOT NULL,
+     refused_at INTEGER NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_review_refusals_thread ON review_refusals(thread_id)`,
+  // Queued inputs saved before full patches and file lists were prepared up front.
+  `UPDATE review_provisioning SET waiting_options = json_remove(waiting_options, '$.reviewInputs')
+     WHERE waiting_options IS NOT NULL`,
 ];
 
 type Row = Record<string, unknown>;
 const REVIEW_DEDUPE_WINNER = `(
-  status NOT IN ('waiting', 'skipped', 'cancelled', 'failed')
+  status NOT IN ('waiting', 'skipped', 'cancelled', 'incomplete', 'failed')
   OR (status = 'waiting' AND head_sha = ? AND EXISTS (
     SELECT 1 FROM review_provisioning WHERE run_id = runs.id
   ))
@@ -220,6 +230,10 @@ export interface ProvisionDispatchOptions {
   reviewInputs?: {
     baseRefOid: string;
     previousVerifiedHead: string | null;
+    /** Every path the review machine's Git lists between the base and the head. */
+    files: string[];
+    /** The full range's patch. Absent for an incremental review, or when too large to attach. */
+    fullPatch?: Awaited<ReturnType<BbPluginApi["sdk"]["projects"]["attachments"]["upload"]>>;
     incremental?: {
       tree: string;
       /** Absent when the patch was too large to attach; the reviewer reads it. */
@@ -656,7 +670,7 @@ export function createStore(db: Database) {
       patch: Partial<
         Pick<
           Run,
-          "status" | "detail" | "threadId" | "commentCount" | "finishedAt"
+          "status" | "detail" | "threadId" | "commentCount" | "startedAt" | "finishedAt"
         >
       >,
     ): void {
@@ -677,6 +691,10 @@ export function createStore(db: Database) {
       if (patch.commentCount !== undefined) {
         sets.push("comment_count = ?");
         params.push(patch.commentCount);
+      }
+      if (patch.startedAt !== undefined) {
+        sets.push("started_at = ?");
+        params.push(patch.startedAt);
       }
       if (patch.finishedAt !== undefined) {
         sets.push("finished_at = ?");
@@ -715,6 +733,20 @@ export function createStore(db: Database) {
            AND status IN ('skipped', 'no_pr_changes', 'cancelled')
            AND (status != 'cancelled' OR detail LIKE ? OR detail = ?)`,
       ).all(`${SUPERSEDED_DETAIL}%`, WAITING_CANCELLED_DETAIL) as Row[]).map(rowToRun);
+    },
+
+    /** Remembers a request SlopCop refused, under the review thread it belongs to. */
+    recordRefusal(refusal: { interactionId: string; threadId: string; request: string }): void {
+      db.prepare(
+        `INSERT INTO review_refusals (interaction_id, thread_id, request, refused_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(interaction_id) DO NOTHING`,
+      ).run(refusal.interactionId, refusal.threadId, refusal.request, Date.now());
+    },
+
+    listRefusals(threadId: string): string[] {
+      return (db.prepare(
+        `SELECT request FROM review_refusals WHERE thread_id = ? ORDER BY refused_at, rowid`,
+      ).all(threadId) as Row[]).map(row => text(row, "request"));
     },
 
     findRunByThread(threadId: string): Run | null {

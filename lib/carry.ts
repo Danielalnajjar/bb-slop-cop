@@ -101,6 +101,12 @@ function splitLocation(first: string): { location: string; rest: string } | null
   return null;
 }
 
+/** A finding's text without its bullet and location. */
+export function findingBody(text: string): string {
+  const [first = "", ...rest] = text.replace(BULLET, "").split(/\r?\n/);
+  return [splitLocation(first.trim())?.rest ?? first, ...rest.map(line => line.trim())].join("\n").trim();
+}
+
 /** Reads a bullet such as ``- `src/a.ts:12` — **Fix it.** Why.``. */
 export function parseFindingBullet(text: string): CarriedFinding | null {
   const clean = stripSuffix(text);

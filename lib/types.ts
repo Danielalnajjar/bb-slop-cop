@@ -145,6 +145,9 @@ export const runStatusSchema = z.enum([
   // retired, or was cancelled first. `failed` is reserved for a review that
   // produced a result and then failed on it.
   "cancelled",
+  // The review stopped without the evidence a verdict needs: an input could
+  // not be prepared or read, the PR moved, or the deadline passed.
+  "incomplete",
   "failed",
 ]);
 export type RunStatus = z.infer<typeof runStatusSchema>;

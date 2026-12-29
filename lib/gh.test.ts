@@ -314,8 +314,8 @@ process.exit(1);
   });
 
   it("falls back to subprocess mode once when auth token is refused", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "slopcop-gh-fwd-"));
-    const executable = join(dir, "slopcop-gh-forward");
+    const dir = await mkdtemp(join(tmpdir(), "slopcop-gh-fallback-"));
+    const executable = join(dir, "slopcop-gh");
     const calls = join(dir, "calls.jsonl");
     await writeFile(executable, `#!${process.execPath}
 const fs = require("node:fs");

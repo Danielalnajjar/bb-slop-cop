@@ -63,6 +63,7 @@ export function conclusionFor(status: RunStatus): CheckConclusion | null {
     case "failed":
       return "failure";
     case "cancelled":
+    case "incomplete":
       return "cancelled";
     case "waiting":
     case "shadowed":
@@ -116,8 +117,9 @@ export function outputFor(input: CompleteCheckInput): {
         summary: `SlopCop failed while reviewing PR #${prNumber} with \`${ruleName}\`.`,
       };
     case "cancelled":
+    case "incomplete":
       return {
-        title: "Review cancelled",
+        title: status === "incomplete" ? "Review incomplete" : "Review cancelled",
         summary: `SlopCop did not reach a verdict for \`${ruleName}\` on PR #${prNumber}; ${commentCount > 0 ? `${commentCount} comment(s) recorded, review incomplete.` : "no findings recorded."}${extra}`,
       };
     default:

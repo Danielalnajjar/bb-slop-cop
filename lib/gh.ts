@@ -4,7 +4,7 @@
 // and comment state itself rather than trusting a transcript. Uses direct HTTPS
 // fetch with a cached token from env or `gh auth token` to avoid spawning a
 // `gh` subprocess per poll, falling back to `gh` when token export is
-// unavailable (for example, `scripts/slopcop-gh-forward`).
+// unavailable.
 import { execFile, spawn } from "node:child_process";
 import type { PullRequest } from "./types";
 
@@ -12,6 +12,8 @@ export class GhError extends Error {
   constructor(
     message: string,
     readonly stderr: string,
+    /** GitHub's JSON reply, which names the rejected fields. */
+    readonly body = "",
   ) {
     super(message);
     this.name = "GhError";
@@ -98,17 +100,19 @@ function httpError(
   }
   const head = statusText ? `HTTP ${status} ${statusText}` : `HTTP ${status}`;
   const stderr = detail ? `${head}: ${detail}` : head;
-  return new GhError(`gh api ${method} ${endpoint} failed: ${stderr}`, stderr);
+  return new GhError(`gh api ${method} ${endpoint} failed: ${stderr}`, stderr, rawBody);
 }
 
 function failFrom(
   args: string[],
   stderr: string,
   fallback: string,
+  body = "",
 ): GhError {
   return new GhError(
     `gh ${args.slice(0, 3).join(" ")} failed: ${stderr.trim() || fallback}`,
     stderr,
+    body,
   );
 }
 
@@ -124,7 +128,7 @@ function run(
       { timeout: timeoutMs, maxBuffer: MAX_BUFFER },
       (error, stdout, stderr) => {
         if (error) {
-          reject(failFrom(args, stderr, error.message));
+          reject(failFrom(args, stderr, error.message, stdout));
           return;
         }
         resolve(stdout);
@@ -186,7 +190,7 @@ function runWithStdin(
         finish(null);
         return;
       }
-      finish(failFrom(args, stderr, `exit ${code ?? "null"}`));
+      finish(failFrom(args, stderr, `exit ${code ?? "null"}`, stdout));
     });
     child.stdin.end(stdin);
   });
