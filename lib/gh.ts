@@ -401,7 +401,9 @@ export function createGhClient(ghPath: string, timeoutMs = 30_000): GhClient {
       const parsed: unknown = token !== null
         ? await fetchJson("GET", pageEndpoint, undefined, token)
         : JSON.parse(await run(ghPath, ["api", pageEndpoint, "--jq", projection], timeoutMs));
-      if (!Array.isArray(parsed)) return rows;
+      if (!Array.isArray(parsed)) {
+        throw new GhError(`GitHub returned non-array JSON for ${endpoint} on page ${page}`, "");
+      }
       for (const item of parsed) rows.push(mapRow(item));
       if (parsed.length < 100) return rows;
     }

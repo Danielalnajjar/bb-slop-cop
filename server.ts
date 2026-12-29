@@ -632,7 +632,7 @@ export default async function plugin(bb: BbPluginApi) {
     repo: string,
     pullRequest: PullRequest,
   ): Promise<boolean> {
-    if (!rules.some(hasPathFilter) || pullRequest.files.length > 0) return true;
+    if (!rules.some(needsFileList) || pullRequest.files.length > 0) return true;
     try {
       pullRequest.files = await waitForWork(() => gh.listFiles(repo, pullRequest.number));
       return true;
@@ -647,8 +647,10 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  function hasPathFilter(rule: Rule): boolean {
-    return rule.conditions.some(condition => condition.kind === "paths");
+  function needsFileList(rule: Rule): boolean {
+    return rule.conditions.some(condition =>
+      condition.kind === "paths" || condition.kind === "max_changed_files"
+    );
   }
 
   /**
@@ -1594,7 +1596,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (pendingRules.length === 0) continue;
         const filesAvailable = await hydrateFiles(pendingRules, repo, pullRequest);
         for (const rule of pendingRules) {
-          if (!filesAvailable && hasPathFilter(rule)) continue;
+          if (!filesAvailable && needsFileList(rule)) continue;
           await dispatchDeferred(rule, pullRequest, maxConcurrent);
         }
       }
@@ -3870,7 +3872,9 @@ export default async function plugin(bb: BbPluginApi) {
         clearTimeout(timer);
       }
     }
-    await hydrateFiles([rule], rule.repo, pullRequest);
+    if (!await hydrateFiles([rule], rule.repo, pullRequest)) {
+      throw new Error(`could not list files for ${rule.repo}#${prNumber}`);
+    }
     const result = evaluateRule(rule, pullRequest, "manual", options);
     return { pullRequest, result };
   }
@@ -4655,6 +4659,13 @@ export default async function plugin(bb: BbPluginApi) {
             includeDraft,
           });
           const run = store.getRun(dispatched.runId);
+          if (dispatched.threadId === null && run !== null &&
+              (run.status === "failed" || run.status === "cancelled" || run.status === "incomplete")) {
+            const blockedReason = run.detail ?? "review preparation was rejected";
+            return fail(json
+              ? JSON.stringify({ ...dispatched, headSha: pullRequest.headRefOid, status: run.status, blockedReason }, null, 2)
+              : `Failed to dispatch ${rule.name} for #${prNumber} (${run.status}). head=${pullRequest.headRefOid} run=${dispatched.runId}: ${blockedReason}`);
+          }
           const skippedReason = run?.status === "skipped" ? run.detail : null;
           const carriedFrom = run?.scopeNote?.startsWith("carried:") &&
             (run.status === "commented" || run.status === "shadowed")

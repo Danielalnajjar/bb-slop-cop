@@ -6,7 +6,7 @@ import { createGhClient, GhError } from "./gh";
 
 const commentProjection = "map({id, body, html_url, in_reply_to_id, pull_request_url, user: {login: .user.login}, path, line, original_line, submitted_at, created_at})";
 
-async function setup(count: number, bodySize = 0, hunkSize = 0) {
+async function setup(count: number, bodySize = 0, hunkSize = 0, malformedPage = 0) {
   const dir = await mkdtemp(join(tmpdir(), "slopcop-gh-"));
   const executable = join(dir, "gh");
   const calls = join(dir, "calls.jsonl");
@@ -28,7 +28,7 @@ const rows = Array.from({length: Math.max(0, end - start)}, (_, i) => ({
   original_line: 3000, created_at: "2026-10-15T00:00:00Z",
   ...(projected ? {} : {diff_hunk: "h".repeat(${hunkSize})}),
 }));
-process.stdout.write(JSON.stringify(rows));
+process.stdout.write(JSON.stringify(page === ${malformedPage} ? {} : rows));
 `, { mode: 0o755 });
   return {
     client: createGhClient(executable),
@@ -37,6 +37,16 @@ process.stdout.write(JSON.stringify(rows));
     cleanup: () => rm(dir, { recursive: true }),
   };
 }
+
+it("rejects a non-array second page instead of returning partial comments", async () => {
+  const { client, cleanup } = await setup(101, 0, 0, 2);
+  try {
+    await expect(client.listReviewComments("owner/repo", 867))
+      .rejects.toThrow(/non-array.*page 2/);
+  } finally {
+    await cleanup();
+  }
+});
 
 it("returns every comment when retained comment data totals over 16 MiB", async () => {
   const count = 250;

@@ -1772,6 +1772,76 @@ describe("automatic review ranges", () => {
     return rule.id;
   }
 
+  it("checks the changed file limit against the actual file list", async () => {
+    stubGh({ pollFiles: () => ["a.ts", "b.ts"] });
+    const { bb, harness } = reviewHost();
+    try {
+      await plugin(bb);
+      await saveRule(harness, { conditions: [{ kind: "max_changed_files", value: 1 }] });
+      const result = await harness.behavior.runCli(["check", ruleName, "7"]);
+      expect(result.stdout).toContain("changes more than 1 files");
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("retries a file count rule on the same head after a failed file lookup", async () => {
+    vi.useFakeTimers();
+    let files: string[] | null = null;
+    stubGh({ readyPullRequest: true, pollFiles: () => files });
+    const { bb, harness } = reviewHost();
+    try {
+      await plugin(bb);
+      await saveRule(harness, { conditions: [{ kind: "max_changed_files", value: 1 }] });
+      const service = harness.behavior.runService("watcher");
+      try {
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
+        files = ["a.ts"];
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+      } finally {
+        service.controller.abort();
+        await service.done;
+      }
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("fails a manual check when required files are unavailable", async () => {
+    stubGh({ pollFiles: () => null });
+    const { bb, harness } = reviewHost();
+    try {
+      await plugin(bb);
+      await saveRule(harness, { conditions: [{ kind: "paths", globs: ["src/**"] }] });
+      expect(await harness.behavior.runCli(["check", ruleName, "7"]))
+        .toMatchObject({ exitCode: 1, stderr: expect.stringContaining("could not list files") });
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it.each([false, true])("fails manual dispatch when preparation is refused (json: %s)", async json => {
+    stubGh({ baseSha: null });
+    const { bb, harness } = reviewHost();
+    try {
+      await plugin(bb);
+      await saveRule(harness);
+      const result = await harness.behavior.runCli(["dispatch", ruleName, "7", ...(json ? ["--json"] : [])]);
+      expect(result.exitCode).toBe(1);
+      if (json) {
+        expect(JSON.parse(result.stderr!)).toMatchObject({
+          status: "incomplete", threadId: null, blockedReason: expect.stringMatching(/merge base/),
+        });
+      } else {
+        expect(result.stderr).toMatch(/incomplete.*merge base/i);
+      }
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
   function insertBaseline(store: ReturnType<typeof createStore>, ruleId: string, overrides: Partial<Run> = {}, base: string | null = fullBase) {
     store.insertRun(makeReviewRun({
       id: "run_verified", ruleId, ruleName, prNumber: 7, headSha: priorHead,
@@ -2367,8 +2437,8 @@ describe("automatic review ranges", () => {
       try {
         await vi.advanceTimersByTimeAsync(0);
         const res = await harness.behavior.runCli(["dispatch", ruleName, "7", "--json"]);
-        expect(res.exitCode).toBe(0);
-        expect(JSON.parse(res.stdout!)).toMatchObject({ carriedFrom: null });
+        expect(res.exitCode).toBe(1);
+        expect(JSON.parse(res.stderr!)).toMatchObject({ status: "failed", blockedReason: expect.any(String) });
         expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
         expect(store.listRuns().find(run => run.headSha === pushedHead)).toMatchObject({
           status: "failed",
@@ -2437,7 +2507,8 @@ describe("automatic review ranges", () => {
       const service = harness.behavior.runService("watcher");
       try {
         await vi.advanceTimersByTimeAsync(0);
-        expect((await harness.behavior.runCli(["dispatch", ruleName, "7"])).exitCode).toBe(0);
+        expect(await harness.behavior.runCli(["dispatch", ruleName, "7"]))
+          .toMatchObject({ exitCode: 1, stderr: expect.stringContaining("superseded while carrying") });
         expect(store.listRuns().find(run => run.headSha === pushedHead)).toMatchObject({
           status: "cancelled",
           detail: "superseded while carrying",
