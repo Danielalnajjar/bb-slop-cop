@@ -2507,36 +2507,39 @@ export default async function plugin(bb: BbPluginApi) {
     return thread === null || reviewThreadOutcome(thread).kind === "running";
   }
 
-  async function superviseReview(threadId: string | null, startedAt: number, end: (detail: string) => Promise<void>): Promise<void> {
-    if (await isOverdue(threadId, startedAt)) {
-      await end(DEADLINE_DETAIL);
-      return;
-    }
-    if (threadId === null || finalizing.has(threadId)) return;
-    for (const id of await reviewTree(threadId)) {
+  async function refuseMissedRequests(threadId: string): Promise<void> {
+    await Promise.all((await reviewTree(threadId)).map(async id => {
       const requests = await bounded(() => bb.sdk.threads.interactions.list({ threadId: id }));
-      for (const request of requests) await refuseRequest(threadId, request as PendingRequest);
-    }
+      await Promise.all(requests.map(request => refuseRequest(threadId, request as PendingRequest)));
+    }));
   }
 
-  async function superviseReviews(): Promise<void> {
+  const supervising = new Set<string>();
+
+  /** Runs one kind of work for one review on its own, so a slow call holds up no other review and no deadline. */
+  function supervise(key: string, work: () => Promise<void>): void {
+    if (supervising.has(key)) return;
+    supervising.add(key);
+    void work().catch(error => {
+      if (!isPluginDisposing()) bb.log.warn(`could not supervise review (${key}): ${messageOf(error)}`);
+    }).finally(() => supervising.delete(key));
+  }
+
+  function superviseReviews(): void {
     const reviews = [
       ...store.listUnfinishedRuns().filter(isReviewInProgress).map(run => ({
-        id: run.id, work: () => superviseReview(run.threadId, run.startedAt, detail => endRunIncomplete(run, detail)),
+        ...run, end: () => endRunIncomplete(run, DEADLINE_DETAIL),
       })),
       ...commitReviews.listRunning().map(review => ({
-        id: review.id, work: () => superviseReview(review.threadId, review.startedAt, async detail => {
-          await endCommitReview(review, detail);
-        }),
+        ...review, end: async () => { await endCommitReview(review, DEADLINE_DETAIL); },
       })),
     ];
-    await Promise.all(reviews.map(async ({ id, work }) => {
-      try {
-        await work();
-      } catch (error) {
-        if (!isPluginDisposing()) bb.log.warn(`could not supervise review ${id}: ${messageOf(error)}`);
-      }
-    }));
+    for (const { id, threadId, startedAt, end } of reviews) {
+      supervise(`deadline ${id}`, async () => {
+        if (await isOverdue(threadId, startedAt)) await end();
+      });
+      if (threadId !== null && !finalizing.has(threadId)) supervise(`requests ${id}`, () => refuseMissedRequests(threadId));
+    }
   }
 
   function finishRun(
@@ -4853,15 +4856,19 @@ export default async function plugin(bb: BbPluginApi) {
         }
       })();
       watcherStartedAt = Date.now();
-      const supervising = (async () => {
+      const supervisingReviews = (async () => {
         // The first wait lets recovery bind threads and publish finished reviews.
         await sleep(SUPERVISE_MS, sweepSignal).catch(() => undefined);
         while (!sweepSignal.aborted) {
-          await superviseReviews();
+          try {
+            superviseReviews();
+          } catch (error) {
+            if (!sweepSignal.aborted) bb.log.warn(`could not supervise reviews: ${messageOf(error)}`);
+          }
           await sleep(SUPERVISE_MS, sweepSignal).catch(() => undefined);
         }
       })();
-      const sweeping = Promise.all([sweepingCommits, supervising]);
+      const sweeping = Promise.all([sweepingCommits, supervisingReviews]);
       try {
         const initial = await readSettings();
         gh = createGhClient(initial.ghPath);

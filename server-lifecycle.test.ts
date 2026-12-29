@@ -3842,6 +3842,25 @@ describe("unattended reviews", () => {
     }
   });
 
+  it("ends reviews on time while BB answers every request sweep and stop slowly", async () => {
+    const { harness, sdk, store } = await supervised();
+    store.insertRun(makeReviewRun({ id: "run_2", prNumber: 43, threadId: "thr_second", startedAt: Date.now() + 60_000 }));
+    sdk.stub("threads.interactions.list", () => new Promise(() => {}));
+    sdk.stub("threads.stop", () => new Promise(() => {}));
+    const service = harness.behavior.runService("watcher");
+    try {
+      await vi.advanceTimersByTimeAsync(15 * 60_000 + 15_000);
+      expect(store.getRun("run_1")?.status).toBe("incomplete");
+      expect(store.getRun("run_2")?.status).toBe("reviewing");
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(store.getRun("run_2")?.status).toBe("incomplete");
+    } finally {
+      service.controller.abort();
+      await service.done;
+      await harness.lifecycle.dispose();
+    }
+  });
+
   it("ends a review whose thread never finished starting, and stops the thread if it appears later", async () => {
     vi.useFakeTimers();
     stubGh();
