@@ -90,6 +90,16 @@ export const threadRequestSchema = z
   .passthrough();
 export type ThreadRequest = z.infer<typeof threadRequestSchema>;
 
+/** The reviewer that takes a review over when the rule's own agent gives no verdict. */
+export const fallbackSchema = z.object({
+  providerId: z.string().min(1),
+  model: z.string().min(1),
+  reasoningLevel: z.string().optional(),
+  /** The machine it runs on; without one, the rule's. */
+  hostId: z.string().optional(),
+}).strict();
+export type Fallback = z.infer<typeof fallbackSchema>;
+
 /** Shadow runs review and store the body but never post to GitHub. */
 export const ruleModeSchema = z.enum(["shadow", "live"]);
 export type RuleMode = z.infer<typeof ruleModeSchema>;
@@ -124,6 +134,7 @@ export const ruleSchema = z.object({
   settleMinutes: settleMinutesSchema,
   visibility: visibilitySchema,
   pipeline: rulePipelineSchema.default("single"),
+  fallback: fallbackSchema.nullable().default(null),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });

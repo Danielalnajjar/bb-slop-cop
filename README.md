@@ -303,7 +303,7 @@ switches every GitHub call to a bot identity — see above.
 
 Rule flags: `--name --repo --project --machine --provider --model --reasoning --permission
 --prompt --paths --base --label --skip-label --trust --dedupe --trigger --settle-minutes
---live --shadow --disabled --hidden --visible`. `--machine <host id|name>` pins the
+--fallback --live --shadow --disabled --hidden --visible`. `--machine <host id|name>` pins the
 BB machine the rule's review worktrees run on. Add `--json` to any command.
 
 `check` explains the rule match and reports whether the head is waiting to settle
@@ -321,6 +321,34 @@ or a previous head was skipped or cancelled because it was superseded.
 | `dedupe` | `once_per_pr` (default) or `once_per_head_sha` |
 | `settleMinutes` | Whole minutes a head must stay unchanged before a `new_commits` review; defaults to `0` (no wait) |
 | `visibility` | `visible` (default) or `hidden` review threads |
+| `fallback` | The [second reviewer](#a-second-reviewer); none by default |
+
+### A second reviewer
+
+`bb slopcop rules edit <rule> --fallback "<provider> <model> <reasoning> [machine]"`
+names a reviewer that takes a review over, once, when the rule's own reviewer
+gives no verdict. `--fallback none` removes it. It keeps the rule's prompt and
+permission mode, and without a machine it runs on the rule's. It needs a
+checkout of the project on its machine. Choose another provider and another
+machine, so that one outage cannot stop both.
+
+It takes over when the first reviewer:
+
+- has not started its first turn 90 seconds after its thread was created, or its
+  machine could not prepare the review;
+- worked for 15 minutes, counted from its first turn;
+- failed, or ended without a result SlopCop can use.
+
+The first thread is stopped and nothing it says later counts, so a review still
+has one ID and one result. The second reviewer gets the same prompt and
+attachments and its own 15 minutes; if it was the verifier that failed, only the
+verifier runs again. The last reviewer a review has may wait five minutes for
+its first turn. When it gives no verdict either, the review is `incomplete` and
+its detail says what each one met. A cancel ends the review at once. A review
+with two reviewers can take about 40 minutes, so a caller should wait 45.
+
+Changing `fallback` does not change the rule's policy: earlier commit verdicts
+still carry.
 
 For example, `bb slopcop rules edit security-sweep --settle-minutes 3` sets a
 three-minute window. SlopCop measures it from the first poll that observes the
@@ -557,7 +585,9 @@ before recording `incomplete`.
 Anything else is `incomplete`, with the reason in `detail`: a failed input
 check, a missing or malformed result, a path not listed, a failed, archived or
 deleted thread, a thread that never started, a refused request the reviewer did not
-read around, the 15-minute deadline, or a cancel. The first terminal
+read around, the 15-minute deadline, or a cancel. A rule with a
+[second reviewer](#a-second-reviewer) tries that one first, except after a
+cancel; `firstReviewer` then says what the first one met. The first terminal
 status wins, so a late pass never overwrites a cancel.
 
 A follow-up settles each earlier finding as `- <id> — resolved — <reason>` or

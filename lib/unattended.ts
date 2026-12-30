@@ -1,7 +1,7 @@
 // The contract for a review nobody is watching: requests are refused, time is
 // bounded, and evidence that could not be read ends the review `incomplete`.
 
-/** How long one review may take, from its start through every stage, retry and repair. */
+/** How long one reviewer may work, from its first turn through every stage, retry and repair. */
 export const REVIEW_DEADLINE_MS = 15 * 60_000;
 export const DEADLINE_DETAIL = `the review did not finish within ${REVIEW_DEADLINE_MS / 60_000} minutes`;
 

@@ -64,7 +64,7 @@ function verdict(
   ].join("\n");
 }
 
-type Prepare = (input: { prior: unknown }, call: { timeoutMs?: number }) => unknown;
+type Prepare = (input: { prior: unknown }, call: { timeoutMs?: number; hostId: string }) => unknown;
 const READY = { kind: "ready", files: FILES, patchBase64: PATCH, follow: null };
 
 async function setup(options: { tip?: string; prepare?: Prepare } = {}) {
@@ -76,7 +76,7 @@ async function setup(options: { tip?: string; prepare?: Prepare } = {}) {
     settings: { pollSeconds: 15 },
     experimental_callHostRpc: (call) => {
       if (call.method !== "prepareCommitReview") throw new Error(`unexpected host call ${call.method}`);
-      return prepare(call.input as { prior: unknown }, call);
+      return prepare(call.input as { prior: unknown }, call as never);
     },
   });
   const { harness } = host;
@@ -92,14 +92,28 @@ async function setup(options: { tip?: string; prepare?: Prepare } = {}) {
   let latestThread = THREAD;
   harness.inspection.sdk.stub("threads.spawn", () => {
     latestThread = spawned++ === 0 ? THREAD : `${THREAD}_${spawned}`;
+    startedAt.set(latestThread, Date.now());
     return makeThreadResponse({ id: latestThread, status: "starting", providerId: "codex" });
   });
   harness.inspection.sdk.stub("threads.get", ({ threadId }) =>
     makeThreadResponse({ id: threadId, status: "running", providerId: "codex" }));
-  harness.inspection.sdk.stub("threads.events.list", () => []);
+  // A thread's first turn starts at once, unless the test names it as stuck.
+  const stuck = new Set<string>();
+  const startedAt = new Map<string, number>();
+  harness.inspection.sdk.stub("threads.events.list", ({ threadId, types }) => {
+    if (!types?.includes("turn/started") || stuck.has(threadId)) return [];
+    return [{ type: "turn/started", createdAt: startedAt.get(threadId) ?? Date.now() }] as never;
+  });
   harness.inspection.sdk.stub("projects.get", () => ({
-    id: "project", sources: [{ hostId: "host_a", path: "/src/widgets", isDefault: true }],
+    id: "project", sources: [
+      { hostId: "host_a", path: "/src/widgets", isDefault: true }, { hostId: "host_b", path: "/other/widgets", isDefault: false },
+    ],
   }) as never);
+  harness.inspection.sdk.stub("hosts.list", () => [{ id: "host_a", name: "box-a" }, { id: "host_b", name: "box-b" }] as never);
+  harness.inspection.sdk.stub("providers.catalog", () => ["codex", "claude-code"].map(id => ({
+    id, info: { id, capabilities: { permissionModes: ["full", "auto"] }, reasoningLevels: [{ id: "high" }] },
+  })) as never);
+  harness.inspection.sdk.stub("system.executionOptions", () => ({ models: [], selectedOnlyModels: [] }) as never);
   harness.inspection.sdk.stub("projects.attachments.upload", args => {
     const { clientFile, filename } = args as { clientFile: Uint8Array; filename: string };
     return { type: "localFile", path: filename, name: filename, sizeBytes: clientFile.length, mimeType: "text/plain" } as never;
@@ -148,7 +162,7 @@ async function setup(options: { tip?: string; prepare?: Prepare } = {}) {
     await service.done;
     await harness.lifecycle.dispose();
   };
-  return { ...host, service, gh, cli, startArgs, start, show, idle, spawnArgs, promptOf, stop, editPrompt };
+  return { ...host, service, gh, cli, startArgs, start, show, idle, spawnArgs, promptOf, stop, editPrompt, stuck, startedAt };
 }
 
 afterEach(() => {
@@ -806,6 +820,285 @@ describe("unattended commit reviews", () => {
       expect(refused.exitCode).toBe(1);
       expect(refused.stderr).toContain("isolated disposable VM");
       expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toEqual([]);
+    } finally {
+      await t.stop();
+    }
+  });
+});
+
+describe("a second reviewer", () => {
+  const FALLBACK_THREAD = `${THREAD}_2`;
+  const FINDINGS = JSON.stringify({ candidates: [{ file: "src/a.ts", line: 4, title: "Charge once", mechanism: "Retry twice", quote: "charge()" }] });
+
+  async function setupFallback(options: Parameters<typeof setup>[0] = {}, ...ruleFlags: string[]) {
+    const t = await setup(options);
+    const edited = await t.harness.behavior.runCli(["rules", "edit", "pr-review", "--fallback", "claude-code opus high box-b", ...ruleFlags]);
+    expect(edited.stderr ?? "").toBe("");
+    return t;
+  }
+  const stops = (t: Awaited<ReturnType<typeof setup>>) =>
+    t.harness.inspection.sdk.callsTo("threads.stop").map(([input]) => (input as { threadId: string }).threadId);
+
+  it("takes over at once when the first thread never starts, and gives the only verdict", async () => {
+    const t = await setupFallback();
+    t.stuck.add(THREAD);
+    try {
+      const { id } = await t.start();
+      await vi.advanceTimersByTimeAsync(75_000);
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(stops(t)).toEqual([THREAD]);
+      expect(t.spawnArgs(1)).toMatchObject({
+        providerId: "claude-code", model: "opus", reasoningLevel: "high",
+        environment: { machine: { hostId: "host_b" }, inputs: { branch: { name: HEAD } } },
+      });
+      expect(t.spawnArgs(1).input).toEqual(t.spawnArgs(0).input);
+      // The second machine got the commit before its worktree was made from it.
+      expect(t.harness.inspection.experimental_hostRpcCalls.map(call => call.hostId)).toEqual(["host_a", "host_b"]);
+
+      await t.idle(verdict(id, "findings"), THREAD);
+      expect(await t.show(id)).toMatchObject({ status: "running", threadId: FALLBACK_THREAD });
+      t.harness.inspection.sdk.stub("threads.get", ({ threadId }) =>
+        makeThreadResponse({ id: threadId, status: "running", providerId: "claude-code" }));
+      await t.idle(verdict(id, "pass"), FALLBACK_THREAD);
+      expect(await t.show(id)).toMatchObject({
+        status: "pass", provider: "claude-code", model: "opus", detail: null, firstReviewer: "codex gpt-test: never started on box-a",
+      });
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(2);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("names what each reviewer met when the second one gives no verdict either", async () => {
+    const t = await setupFallback();
+    t.stuck.add(THREAD);
+    try {
+      const { id } = await t.start();
+      await vi.advanceTimersByTimeAsync(105_000);
+      await vi.advanceTimersByTimeAsync(14 * 60_000);
+      expect(await t.show(id)).toMatchObject({ status: "running" });
+      await vi.advanceTimersByTimeAsync(75_000);
+      expect(await t.show(id)).toMatchObject({
+        status: "incomplete",
+        detail: "codex gpt-test: never started on box-a; then claude-code opus: the review did not finish within 15 minutes",
+      });
+      expect(stops(t)).toEqual([THREAD, FALLBACK_THREAD]);
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(2);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("counts the 15 minutes from the first turn", async () => {
+    const t = await setupFallback();
+    t.stuck.add(THREAD);
+    try {
+      await t.start();
+      await vi.advanceTimersByTimeAsync(60_000);
+      t.stuck.delete(THREAD);
+      t.startedAt.set(THREAD, Date.now());
+      await vi.advanceTimersByTimeAsync(14 * 60_000 + 45_000);
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(2);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("ends a review with one reviewer that never starts after five minutes", async () => {
+    const t = await setup();
+    t.stuck.add(THREAD);
+    try {
+      const { id } = await t.start();
+      await vi.advanceTimersByTimeAsync(4 * 60_000 + 45_000);
+      expect(await t.show(id)).toMatchObject({ status: "running" });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await t.show(id)).toMatchObject({ status: "incomplete", detail: "never started on box-a" });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it.each([
+    { end: "fails", emit: (t: Awaited<ReturnType<typeof setup>>) => t.harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: THREAD, status: "error" }), error: "out of usage",
+    }), met: "out of usage" },
+    { end: "says nothing", emit: (t: Awaited<ReturnType<typeof setup>>) => t.idle(null, THREAD), met: "the review thread finished without a final message" },
+  ])("takes over when the first reviewer $end", async ({ emit, met }) => {
+    const t = await setupFallback();
+    try {
+      const { id } = await t.start();
+      await emit(t);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(await t.show(id)).toMatchObject({ status: "running", threadId: FALLBACK_THREAD, firstReviewer: `codex gpt-test: ${met}` });
+      await t.idle(verdict(id, "pass"), FALLBACK_THREAD);
+      expect(await t.show(id)).toMatchObject({ status: "pass" });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("repeats only the verifier when the verifier fails", async () => {
+    const t = await setupFallback({ prepare: () => ({ ...READY, prepackBase64: PATCH }) }, "--pipeline", "finder-verifier");
+    try {
+      const { id } = await t.start();
+      await t.idle(FINDINGS);
+      await t.idle(null, FALLBACK_THREAD);
+      expect(await t.show(id)).toMatchObject({ status: "running", stage: "verifier", threadId: `${THREAD}_3` });
+      expect(t.promptOf(2)).toBe(t.promptOf(1));
+      expect(t.spawnArgs(2)).toMatchObject({ providerId: "claude-code" });
+      await t.idle(verdict(id, "findings"), `${THREAD}_3`);
+      expect(await t.show(id)).toMatchObject({ status: "findings" });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("keeps the second reviewer for the verifier after it took over the finder", async () => {
+    const t = await setupFallback({ prepare: () => ({ ...READY, prepackBase64: PATCH }) }, "--pipeline", "finder-verifier");
+    t.stuck.add(THREAD);
+    try {
+      const { id } = await t.start();
+      await vi.advanceTimersByTimeAsync(105_000);
+      await t.idle(FINDINGS, FALLBACK_THREAD);
+      expect(t.spawnArgs(2)).toMatchObject({ providerId: "claude-code", environment: { machine: { hostId: "host_b" } } });
+      await t.idle(null, `${THREAD}_3`);
+      expect(await t.show(id)).toMatchObject({ status: "incomplete" });
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(3);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("starts with the second reviewer when the first machine cannot prepare the review", async () => {
+    const t = await setupFallback({ prepare: (_input, call) => {
+      if (call.hostId === "host_a") throw new Error("host offline");
+      return READY;
+    } });
+    try {
+      const { id } = await t.start();
+      expect(t.spawnArgs(0)).toMatchObject({ providerId: "claude-code", environment: { machine: { hostId: "host_b" } } });
+      await t.idle(null);
+      expect(await t.show(id)).toMatchObject({
+        status: "incomplete",
+        detail: "codex gpt-test: could not prepare the review on host_a: host offline; then claude-code opus: the review thread finished without a final message",
+      });
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("does not replace a cancelled review", async () => {
+    const t = await setupFallback();
+    try {
+      const { id } = await t.start();
+      await t.cli("cancel", id);
+      expect(await t.show(id)).toMatchObject({ status: "incomplete", detail: "cancelled by caller", firstReviewer: null });
+      expect(t.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("launches the second reviewer again when the plugin stopped between the two", async () => {
+    const t = await setupFallback();
+    try {
+      const { id } = await t.start();
+      const db = t.bb.storage.database() as unknown as { prepare(sql: string): { run(...args: unknown[]): unknown } };
+      db.prepare("UPDATE review_attempts SET attempt = 2, met = 'codex gpt-test: stuck' WHERE review_id = ?").run(id);
+      db.prepare("UPDATE commit_reviews SET thread_id = NULL WHERE id = ?").run(id);
+      // The replaced thread is still listed under its own title.
+      t.harness.inspection.sdk.stub("threads.list", () => [
+        makeThreadResponse({ id: THREAD, originPluginId: t.bb.pluginId, title: `SlopCop commit: pr-review [${id}]` }),
+      ] as never);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(await t.show(id)).toMatchObject({ status: "running", threadId: FALLBACK_THREAD });
+      expect(t.spawnArgs(1)).toMatchObject({ providerId: "claude-code", title: expect.stringMatching(/\(fallback\)$/) });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("stops a first reviewer that a stopped plugin left running beside the second", async () => {
+    const t = await setupFallback();
+    t.stuck.add(THREAD);
+    let next: Awaited<ReturnType<typeof t.harness.lifecycle.reload>> | undefined;
+    try {
+      const { id } = await t.start();
+      await vi.advanceTimersByTimeAsync(105_000);
+      const title = (index: number) => (t.spawnArgs(index) as unknown as { title: string }).title;
+      const threads = [THREAD, FALLBACK_THREAD].map((threadId, index) =>
+        makeThreadResponse({ id: threadId, originPluginId: t.bb.pluginId, title: title(index) }));
+      t.service.controller.abort();
+      await t.service.done;
+      next = await t.harness.lifecycle.reload(plugin);
+      const { sdk } = next.harness.inspection;
+      sdk.stub("threads.list", () => threads as never);
+      sdk.stub("threads.get", ({ threadId }) => makeThreadResponse({ id: threadId, status: "running" }));
+      sdk.stub("threads.experimental_listDescendants", () => ({ threads: [] }));
+      sdk.stub("threads.stop", () => ({ ok: true }));
+      sdk.stub("threads.archive", () => ({ ok: true }));
+      const service = next.harness.behavior.runService("watcher");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sdk.callsTo("threads.stop")).toEqual([[{ threadId: THREAD }]]);
+      expect(createCommitReviewStore(next.bb.storage.database() as never).get(id)).toMatchObject({ status: "running", threadId: FALLBACK_THREAD });
+      service.controller.abort();
+      await service.done;
+    } finally {
+      await (next ?? t).harness.lifecycle.dispose();
+    }
+  });
+
+  it("stops a first thread that BB creates only after the second reviewer took over", async () => {
+    const t = await setupFallback();
+    let created!: () => void;
+    let spawns = 0;
+    t.harness.inspection.sdk.stub("threads.spawn", () => ++spawns === 1
+      ? new Promise(resolve => { created = () => resolve(makeThreadResponse({ id: THREAD })); }) as never
+      : makeThreadResponse({ id: FALLBACK_THREAD }));
+    try {
+      const starting = t.cli(...t.startArgs(), "--json");
+      await vi.advanceTimersByTimeAsync(15 * 60_000 + 30_000);
+      expect(spawns).toBe(2);
+      created();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(JSON.parse((await starting).stdout ?? "")).toMatchObject({ status: "running", threadId: FALLBACK_THREAD });
+      expect(stops(t)).toEqual([THREAD]);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("ends a review whose second thread BB never creates", async () => {
+    const t = await setupFallback();
+    try {
+      const { id } = await t.start();
+      t.harness.inspection.sdk.stub("threads.spawn", () => new Promise(() => {}) as never);
+      await t.idle(null);
+      await vi.advanceTimersByTimeAsync(15 * 60_000 + 30_000);
+      expect(await t.show(id)).toMatchObject({ status: "incomplete" });
+    } finally {
+      await t.stop();
+    }
+  });
+
+  it("is a rule setting that keeps earlier verdicts, survives a panel save, and can be removed", async () => {
+    const t = await setup();
+    const fallbackOf = async () => (JSON.parse((await t.harness.behavior.runCli(["rules", "--json"])).stdout ?? "") as { fallback: unknown }[])[0]!.fallback;
+    try {
+      const first = await t.start();
+      await t.idle(verdict(first.id, "pass"));
+      await t.harness.behavior.runCli(["rules", "edit", "pr-review", "--fallback", "claude-code opus high box-b"]);
+      expect(await t.start("feature-y")).toMatchObject({ mode: "carried", status: "pass" });
+      await t.editPrompt("Flag money bugs.");
+      expect(await fallbackOf()).toEqual({ providerId: "claude-code", model: "opus", reasoningLevel: "high", hostId: "host_b" });
+      expect((await t.harness.behavior.runCli(["rules", "edit", "pr-review", "--fallback", "claude-code opus high nowhere"])).exitCode).toBe(1);
+      expect((await t.harness.behavior.runCli(["rules", "edit", "pr-review", "--fallback", "claude-code opus wild"])).exitCode).toBe(1);
+      await t.harness.behavior.runCli(["rules", "edit", "pr-review", "--fallback", "none"]);
+      expect(await fallbackOf()).toBeNull();
     } finally {
       await t.stop();
     }

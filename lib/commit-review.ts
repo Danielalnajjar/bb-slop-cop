@@ -218,6 +218,14 @@ export function createCommitReviewStore(db: Database) {
         review.startedAt, review.finishedAt,
       );
     },
+    /** Leaves a running review without a thread for its next reviewer, which gets its own format repair. */
+    reassign(id: string, provider: string, model: string): void {
+      db.prepare(
+        `UPDATE commit_reviews SET thread_id = NULL, provider = ?, model = ?, model_source = 'requested',
+           repair_attempted = 0, repair_min_verdict = NULL, repair_requested_at = NULL, repair_source_hash = NULL
+         WHERE id = ? AND status = 'running'`,
+      ).run(provider, model, id);
+    },
     setThread(id: string, threadId: string): void {
       db.prepare(`UPDATE commit_reviews SET thread_id = ? WHERE id = ?`).run(threadId, id);
     },

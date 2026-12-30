@@ -44,7 +44,7 @@ bb slopcop rules add \
 
 Flags: `--name --repo --project --machine --provider --model --reasoning --permission
 --prompt --paths --base --label --skip-label --trust --dedupe
---trigger --settle-minutes --live --shadow --disabled --hidden --visible`.
+--trigger --settle-minutes --fallback --live --shadow --disabled --hidden --visible`.
 `--machine <host id|name>` pins the BB machine the review worktrees run on.
 
 `--hidden` spawns review threads with `visibility: "hidden"`: they stay out of

@@ -212,6 +212,18 @@ export const MIGRATIONS: string[] = [
   // Queued inputs saved before full patches and file lists were prepared up front.
   `UPDATE review_provisioning SET waiting_options = json_remove(waiting_options, '$.reviewInputs')
      WHERE waiting_options IS NOT NULL`,
+  `ALTER TABLE rules ADD COLUMN fallback TEXT`,
+  // The reviewer at work on a commit review or a run (lib/attempts.ts).
+  `CREATE TABLE review_attempts (
+     review_id TEXT PRIMARY KEY,
+     attempt INTEGER NOT NULL,
+     reviewer TEXT NOT NULL,
+     brief TEXT NOT NULL,
+     spawned_at INTEGER NOT NULL,
+     working_since INTEGER,
+     worked_ms INTEGER NOT NULL DEFAULT 0,
+     met TEXT
+   )`,
 ];
 
 type Row = Record<string, unknown>;
@@ -291,6 +303,7 @@ export function rowToRule(row: Row): Rule {
     pipeline: text(row, "pipeline", "single") === "finder-verifier"
       ? "finder-verifier"
       : "single",
+    fallback: parseJson<Rule["fallback"]>(row.fallback, null),
     createdAt: num(row, "created_at"),
     updatedAt: num(row, "updated_at"),
   };
@@ -441,8 +454,8 @@ export function createStore(db: Database) {
       db.prepare(
         `INSERT INTO rules (id, name, repo, enabled, mode, triggers, conditions,
            author_trust, prompt, request, dedupe, visibility,
-           created_at, updated_at, settle_minutes, pipeline)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           created_at, updated_at, settle_minutes, pipeline, fallback)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name, repo = excluded.repo, enabled = excluded.enabled,
            mode = excluded.mode, triggers = excluded.triggers,
@@ -450,7 +463,8 @@ export function createStore(db: Database) {
            prompt = excluded.prompt, request = excluded.request,
            dedupe = excluded.dedupe,
            visibility = excluded.visibility, updated_at = excluded.updated_at,
-           settle_minutes = excluded.settle_minutes, pipeline = excluded.pipeline`,
+           settle_minutes = excluded.settle_minutes, pipeline = excluded.pipeline,
+           fallback = excluded.fallback`,
       ).run(
         rule.id,
         rule.name,
@@ -468,6 +482,7 @@ export function createStore(db: Database) {
         rule.updatedAt,
         rule.settleMinutes,
         rule.pipeline ?? "single",
+        rule.fallback == null ? null : JSON.stringify(rule.fallback),
       );
       discardWaiting("rule_id = ? AND (repo != ? OR ? = 0)",
         [rule.id, rule.repo, rule.enabled ? 1 : 0], "rule disabled or moved to a different repository");

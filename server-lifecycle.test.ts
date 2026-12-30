@@ -3913,6 +3913,65 @@ describe("unattended reviews", () => {
     }
   });
 
+  it("goes on with the rule's second reviewer when a thread never starts, but not after a cancel", async () => {
+    vi.useFakeTimers();
+    stubGh();
+    const { bb, harness } = createFakePluginHost({ settings: { pollSeconds: 15 } });
+    const { sdk } = harness.inspection;
+    let spawned = 0;
+    sdk.stub("threads.spawn", () => makeThreadResponse({ id: `thr_${++spawned}` }));
+    sdk.stub("threads.get", ({ threadId }) => makeThreadResponse({ id: threadId, status: "starting" }));
+    sdk.stub("threads.events.list", () => []);
+    sdk.stub("threads.list", () => []);
+    sdk.stub("threads.queue.list", () => []);
+    sdk.stub("threads.stop", () => ({ ok: true }));
+    sdk.stub("threads.archive", () => ({ ok: true }));
+    sdk.stub("hosts.list", () => [{ id: "host_default", name: "box-a" }] as never);
+    await plugin(bb);
+    const store = createStore(bb.storage.database() as never);
+    const service = harness.behavior.runService("watcher");
+    try {
+      await harness.behavior.callRpc("saveRule", { id: null, rule: {
+        name: "review", repo: "acme/widgets", request: { projectId: "project", providerId: "codex", model: "test" },
+        fallback: { providerId: "claude-code", model: "opus", hostId: "host_b" },
+      } });
+      await harness.behavior.runCli(["dispatch", "review", "7"]);
+      await vi.advanceTimersByTimeAsync(120_000);
+      const [run] = store.listRuns();
+      expect(run).toMatchObject({ status: "reviewing", threadId: "thr_2" });
+      expect(sdk.callsTo("threads.stop")).toEqual([[{ threadId: "thr_1" }]]);
+      expect(sdk.callsTo("threads.spawn")[1]![0]).toMatchObject({
+        providerId: "claude-code", environment: { machine: { hostId: "host_b" } }, title: expect.stringMatching(/\(fallback\)$/),
+      });
+      await harness.behavior.emitThreadEvent("thread.idle", {
+        thread: makeThreadResponse({ id: "thr_2", status: "idle" }),
+        lastAssistantText: `🚨 **SLOP COP** 🚨 · \`review\`\n\nNothing survives.\n\n<!-- slopcop:rule=review run=${run!.id} sha=${run!.headSha} kind=summary -->`,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.listRuns()).toMatchObject([{ status: "shadowed", finishedAt: expect.any(Number) }]);
+
+      await harness.behavior.runCli(["dispatch", "review", "7", "--force"]);
+      const second = store.listRuns().find(candidate => candidate.threadId === "thr_3")!;
+      await harness.behavior.runCli(["runs", "cancel", second.id]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.getRun(second.id)).toMatchObject({ status: "cancelled", detail: "cancelled by operator" });
+      expect(spawned).toBe(3);
+
+      // A run whose head is already obsolete gets no second reviewer.
+      await harness.behavior.runCli(["dispatch", "review", "7", "--force"]);
+      const old = store.listRuns().find(candidate => candidate.threadId === "thr_4")!;
+      store.insertRun(makeReviewRun({ id: "newer", ruleId: old.ruleId, prNumber: 7, headSha: "c".repeat(40), threadId: "thr_newer", startedAt: Date.now() + 1 }));
+      await harness.behavior.emitThreadEvent("thread.failed", { thread: makeThreadResponse({ id: "thr_4", status: "error" }), error: "gone" });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(store.getRun(old.id)).toMatchObject({ status: "cancelled", detail: "gone" });
+      expect(spawned).toBe(4);
+    } finally {
+      service.controller.abort();
+      await service.done;
+      await harness.lifecycle.dispose();
+    }
+  });
+
   it("ends reviews on time while BB answers every request sweep and stop slowly", async () => {
     const { harness, sdk, store } = await supervised();
     store.insertRun(makeReviewRun({ id: "run_2", prNumber: 43, threadId: "thr_second", startedAt: Date.now() + 60_000 }));
