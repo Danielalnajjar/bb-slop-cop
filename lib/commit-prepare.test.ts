@@ -124,7 +124,7 @@ describe("prepareCommitReview", () => {
     const base = workCommit(null, { "a.txt": "a\n" });
     const head = workCommit(base, { "a.txt": "b\n" });
     expect(await prepare(checkout, { head, base })).toEqual({
-      kind: "refused", detail: `commit ${head} is not available from origin on the review machine`,
+      kind: "refused", detail: expect.stringMatching(`commit ${head} .*not our ref ${head}`),
     });
   });
 

@@ -52,18 +52,18 @@ it("reports a path absent only from a tree listing that was read and does not na
     t1: { tree: [{ path: "kept.ts", type: "blob", sha: "b1" }] },
   };
   const request = vi.fn(async (_method: string, endpoint: string) => trees[endpoint.split("/").pop()!] ?? null);
-  const absent = snapshotTree({ request }, "acme/widgets");
-  expect(await absent(head, "src/gone.ts")).toBe(true);
-  expect(await absent(head, "lib/gone.ts")).toBe(true);
-  expect(await absent(head, "README.md/x.ts")).toBe(true);
-  expect(await absent(head, "src/kept.ts")).toBe(false);
-  expect(await absent(head, "src/../x.ts")).toBe(false);
+  const stateAt = snapshotTree({ request }, "acme/widgets");
+  expect(await stateAt(head, "src/gone.ts")).toBe("absent");
+  expect(await stateAt(head, "lib/gone.ts")).toBe("absent");
+  expect(await stateAt(head, "README.md/x.ts")).toBe("absent");
+  expect(await stateAt(head, "src/kept.ts")).toBe("present");
+  expect(await stateAt(head, "src/../x.ts")).toBe("unreadable");
   expect(request).toHaveBeenCalledWith("GET", `repos/acme/widgets/git/trees/${head}`);
 
   const truncated = snapshotTree({ request: async () => ({ truncated: true, tree: [] }) }, "acme/widgets");
-  expect(await truncated(head, "src/gone.ts")).toBe(false);
+  expect(await truncated(head, "src/gone.ts")).toBe("unreadable");
   const failing = snapshotTree({ request: async () => { throw new Error("HTTP 404"); } }, "acme/widgets");
-  expect(await failing(head, "src/gone.ts")).toBe(false);
+  expect(await failing(head, "src/gone.ts")).toBe("unreadable");
   const unreadable = snapshotTree({ request: async () => [] }, "acme/widgets");
-  expect(await unreadable(head, "src/gone.ts")).toBe(false);
+  expect(await unreadable(head, "src/gone.ts")).toBe("unreadable");
 });

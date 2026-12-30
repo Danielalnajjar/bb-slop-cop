@@ -27,7 +27,7 @@ import {
   COMMIT_REVIEW_MAX_WAIT_SECONDS,
   commitPolicy,
   createCommitReviewStore,
-  deletedFindingFiles,
+  findingsInDeletedFiles,
   FOLLOW_UP_MAX_FILE_RATIO,
   FOLLOW_UP_MAX_LINES,
   formatCommitReviewDuration,
@@ -3206,7 +3206,7 @@ export default async function plugin(bb: BbPluginApi) {
         ? { status: "incomplete", detail: `the earlier review ${review.priorReviewId} is gone`, body: finalMessage }
         : await waitForWork(async () => {
             const earlier = prior === null ? [] : openMustFix(prior);
-            const deleted = await deletedFindingFiles(snapshotTree(gh, review.repo), review, earlier);
+            const deleted = await findingsInDeletedFiles(snapshotTree(gh, review.repo), review, earlier, commitReviews.get);
             return verifyCommitBaseline(
               parseCommitVerdict(finalMessage, review, earlier, deleted),
               review,

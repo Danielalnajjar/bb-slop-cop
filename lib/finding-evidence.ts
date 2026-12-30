@@ -46,36 +46,38 @@ export function snapshotFiles(gh: Pick<GhClient, "request">, repo: string) {
 
 export type ReadSnapshotFile = ReturnType<typeof snapshotFiles>;
 
+export type PathState = "present" | "absent" | "unreadable";
+
 /**
- * Answers whether a path is missing from the tree at a commit, walking one
- * directory listing per segment. Only a listing that was read and does not
- * name the path counts as absent; a failed or truncated read counts as present.
+ * Answers whether a commit's tree has a path, walking one directory listing per
+ * segment. Only a listing that was read and does not name the path makes it
+ * absent; a failed or truncated read is unreadable.
  */
 export function snapshotTree(gh: Pick<GhClient, "request">, repo: string) {
-  return async (sha: string, path: string): Promise<boolean> => {
+  return async (sha: string, path: string): Promise<PathState> => {
     const parts = path.split("/");
-    if (parts.some(part => part === "" || part === "." || part === "..")) return false;
+    if (parts.some(part => part === "" || part === "." || part === "..")) return "unreadable";
     type Tree = { truncated?: boolean; tree?: { path?: string; type?: string; sha?: string }[] };
     try {
       let tree = sha;
       for (const [index, part] of parts.entries()) {
         const listing = await gh.request("GET", `repos/${repo}/git/trees/${tree}`) as Tree | null;
-        if (!Array.isArray(listing?.tree)) return false;
+        if (!Array.isArray(listing?.tree)) return "unreadable";
         const entry = listing.tree.find(item => item.path === part);
-        if (entry === undefined) return listing.truncated !== true;
-        if (index === parts.length - 1) return false;
-        if (entry.type !== "tree") return true;
-        if (typeof entry.sha !== "string") return false;
+        if (entry === undefined) return listing.truncated === true ? "unreadable" : "absent";
+        if (index === parts.length - 1) return "present";
+        if (entry.type !== "tree") return "absent";
+        if (typeof entry.sha !== "string") return "unreadable";
         tree = entry.sha;
       }
-      return false;
+      return "unreadable";
     } catch {
-      return false;
+      return "unreadable";
     }
   };
 }
 
-export type AbsentAt = ReturnType<typeof snapshotTree>;
+export type PathStateAt = ReturnType<typeof snapshotTree>;
 
 async function hasSourceLine(read: ReadSnapshotFile, sha: string, text: string): Promise<boolean> {
   for (const { path, line } of citedLines(text, sha)) {

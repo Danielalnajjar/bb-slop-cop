@@ -15,7 +15,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { Database } from "./db";
 import { COMMIT_DIFF_OPTIONS, REVIEW_GIT_OPTIONS } from "./review-delta";
-import { baselineAttributionInstructions, hasBaselineEvidence, type AbsentAt, type ReadSnapshotFile } from "./finding-evidence";
+import { baselineAttributionInstructions, hasBaselineEvidence, type PathStateAt, type ReadSnapshotFile } from "./finding-evidence";
 import { citesResolvedHeadLine, isUncitedPreExistingNote, parseFindingBullet } from "./carry";
 import { isFenceClose, matchFenceOpen, type FenceState } from "./marker";
 import { incompleteReviewReason } from "./verify";
@@ -358,19 +358,27 @@ function findingFile(finding: Pick<CommitFinding, "path">): string | null {
 }
 
 /**
- * The files of earlier findings that this range changed and the head no longer
- * has. A resolved finding in such a file needs no head line citation: no line
- * is left to cite.
+ * The IDs of earlier findings whose file the head no longer has, so no line is
+ * left to cite. The range must have changed the file; a full review's range
+ * leaves out a file the branch added and later removed, so there the review
+ * that raised the finding must have covered the file while it existed.
  */
-export async function deletedFindingFiles(
-  absent: AbsentAt,
-  review: Pick<CommitReview, "headSha" | "files">,
+export async function findingsInDeletedFiles(
+  stateAt: PathStateAt,
+  review: Pick<CommitReview, "headSha" | "files" | "mode">,
   earlier: CommitFinding[],
+  getReview: (id: string) => Pick<CommitReview, "headSha" | "files"> | null,
 ): Promise<Set<string>> {
-  const changed = new Set(review.files);
-  const files = [...new Set(earlier.map(findingFile).filter((file): file is string => file !== null && changed.has(file)))];
-  const gone = await Promise.all(files.map(file => absent(review.headSha, file)));
-  return new Set(files.filter((_, index) => gone[index]));
+  const deleted = await Promise.all(earlier.map(async finding => {
+    const file = findingFile(finding);
+    if (file === null) return false;
+    if (!review.files.includes(file)) {
+      const raised = review.mode === "full" ? getReview(finding.raisedIn) : null;
+      if (!raised?.files.includes(file) || await stateAt(raised.headSha, file) !== "present") return false;
+    }
+    return await stateAt(review.headSha, file) === "absent";
+  }));
+  return new Set(earlier.filter((_, index) => deleted[index]).map(finding => finding.id));
 }
 
 export function assertSha(value: string | undefined, flag: string): string {
@@ -1112,7 +1120,8 @@ const PREAMBLE_GAP_RE = new RegExp([
 const PREAMBLE_BLOCKER = String.raw`(?:must[- ]fix|must\s+be\s+fixed|block(?:ing|ers?)|critical\s+bug)\b`;
 const PREAMBLE_BLOCKER_RE = new RegExp(String.raw`\b${PREAMBLE_BLOCKER}`, "i");
 const PREAMBLE_NO_BLOCKER_RE = new RegExp(
-  String.raw`\b(?:no|not|none|never|cannot|without|below|fails?|failed|\w+n't)(?:\s+(?!(?:is|are|was|were)\b)[\w-]+){0,5}?\s+${PREAMBLE_BLOCKER}`, "gi",
+  String.raw`\b(?:no|not|none|never|cannot|without|below|fails?|failed|\w+n't)(?:\s+(?!(?:is|are|was|were)\b)[\w-]+){0,5}?\s+${PREAMBLE_BLOCKER}`
+  + String.raw`|(?<!\b(?:not|never|cannot|no\s+longer|hardly|\w+n['’]t)\s+(?:\w+\s+){0,2})\bnon-blocking\b`, "gi",
 );
 const FINDING_BULLET_RE = /^`[^`]+`\s*[–—-]/;
 
@@ -1137,6 +1146,23 @@ function validateHarmlessPreamble(lines: string[], verdict: CommitVerdict): stri
     }
   }
   return null;
+}
+
+/** Drops repeats of an identical final marker line; any other second marker stays and is refused. */
+function withoutRepeatedFinalMarker(lines: string[]): string[] {
+  const last = lines.at(-1)!.trim();
+  if (!last.startsWith("<!-- slopcop-commit:")) return lines;
+  let end = lines.length;
+  for (let i = end - 2; i >= 0; i--) {
+    const line = lines[i]!.trim();
+    if (line === last) end = i + 1;
+    else if (line !== "") break;
+  }
+  return lines.slice(0, end);
+}
+
+function countMarkers(lines: string[]): number {
+  return lines.join("\n").split("slopcop-commit:").length - 1;
 }
 
 function parseMarkerLine(raw: string, review: MarkerTarget): CommitVerdict | null {
@@ -1169,12 +1195,11 @@ function parseMarkerLine(raw: string, review: MarkerTarget): CommitVerdict | nul
  * contradiction that repair could downgrade.
  */
 function checkRepairEligibility(
-  message: string,
   lines: string[],
   review: MarkerTarget & Pick<CommitReview, "files">,
   earlier: CommitFinding[],
 ): CommitVerdict | null {
-  if (message.split("slopcop-commit:").length - 1 !== 1) return null;
+  if (countMarkers(lines) !== 1) return null;
   let markerVerdict: CommitVerdict | null = null;
   let markerCount = 0;
   let fence: FenceState | null = null;
@@ -1420,8 +1445,8 @@ export function parseCommitVerdict(
   finalMessage: string | null,
   review: MarkerTarget & Pick<CommitReview, "files">,
   earlier: CommitFinding[] = [],
-  /** From `deletedFindingFiles`: earlier-finding files the range deleted. */
-  deletedFiles: ReadonlySet<string> = new Set(),
+  /** From `findingsInDeletedFiles`. */
+  inDeletedFiles: ReadonlySet<string> = new Set(),
 ): CommitReviewOutcome {
   const message = (finalMessage ?? "").trim();
   if (message === "") {
@@ -1429,8 +1454,8 @@ export function parseCommitVerdict(
   }
   const inputs = incompleteReviewReason(message);
   if (inputs !== null) return { status: "incomplete", detail: inputs, body: message, repairable: false };
-  const lines = message.split(/\r?\n/);
-  const repairVerdict = checkRepairEligibility(message, lines, review, earlier);
+  const lines = withoutRepeatedFinalMarker(message.split(/\r?\n/));
+  const repairVerdict = checkRepairEligibility(lines, review, earlier);
   const incomplete = (detail: string, forceNonRepairable = false): CommitReviewOutcome => ({
     status: "incomplete",
     detail: `unreadable verdict: ${detail}`,
@@ -1439,7 +1464,7 @@ export function parseCommitVerdict(
     ...(repairVerdict !== null && !forceNonRepairable ? { repairVerdict } : {}),
   });
   const hasPrior = review.priorReviewId !== null;
-  const mentions = message.split("slopcop-commit:").length - 1;
+  const mentions = countMarkers(lines);
   if (mentions !== 1) return incomplete(`expected one slopcop-commit marker, found ${mentions}`);
   const marker = /^<!-- slopcop-commit:(\S.*\S) -->$/.exec(lines[lines.length - 1]!.trim());
   if (marker === null) return incomplete("the last line is not exactly the marker");
@@ -1534,11 +1559,10 @@ export function parseCommitVerdict(
       const finding = findEarlier(earlier, match[1]!);
       if (finding === undefined) return incomplete(`the earlier-findings section names unknown finding ${match[1]}`);
       if (settled.has(finding.id)) return incomplete(`earlier finding ${finding.id} is listed twice`);
-      const file = findingFile(finding);
       if (
         match[2]!.toLowerCase() === "resolved" &&
         !citesResolvedHeadLine(match[3]!, review.headSha) &&
-        (file === null || !deletedFiles.has(file))
+        !inDeletedFiles.has(finding.id)
       ) {
         return incomplete(`earlier finding ${finding.id} has no new-head line citation`, true);
       }

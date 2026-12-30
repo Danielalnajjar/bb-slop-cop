@@ -13,7 +13,7 @@ import {
   parseCommitVerdict,
   parseFinderCandidates,
   type CommitReview,
-  deletedFindingFiles,
+  findingsInDeletedFiles,
   verifyCommitBaseline,
   verifyCommitBranch,
 } from "./commit-review";
@@ -161,6 +161,14 @@ describe("parseCommitVerdict", () => {
     ["a blocker followed by a negation", message({ preface: "This is a must-fix because the check does not run." }), "conflicting verdict", false],
     ["an unclosed code fence", message({ notes: ["- `src/a.ts:1` — **Example.** Like this:", "  ```"] }), "an unclosed code fence", false],
     ["prose in the notes", message({ notes: ["Looks fine overall."] }), "notes", true],
+    ["a blocking note in the preamble", message({ preface: "One blocking note." }), "conflicting verdict", false],
+    ["a denied non-blocking note", message({ preface: "This is not non-blocking." }), "conflicting verdict", false],
+    ["a contracted denial of a non-blocking note", message({ preface: "This isn’t a non-blocking note." }), "conflicting verdict", false],
+    ["a finding that is no longer non-blocking", message({ preface: "The bug is no longer non-blocking." }), "conflicting verdict", false],
+    ["a repeated pass marker after a findings marker", `${message({ markerVerdict: "findings" })}\n${commitMarker(REVIEW, "pass")}\n${commitMarker(REVIEW, "pass")}`, "found 2", false],
+    ["a repeated marker for another head", `${message({ marker: commitMarker({ ...REVIEW, headSha: "c".repeat(40) }, "pass") })}\n${commitMarker({ ...REVIEW, headSha: "c".repeat(40) }, "pass")}`, "names head", false],
+    ["a repeated marker with an unknown verdict", `${message({ verdict: "clean" })}\n${commitMarker(REVIEW, "clean")}`, "marker verdict is clean", false],
+    ["a fenced copy of the marker", `${message({ marker: `\`\`\`\n${commitMarker(REVIEW, "pass")}\n\`\`\`` })}\n${commitMarker(REVIEW, "pass")}`, "found 2", false],
     ["two markers", message({ notes: [commitMarker(REVIEW, "pass")] }), "found 2", false],
     ["a path outside the range on pass (probe I)", message({ files: [...REVIEW.files, "src/c.ts"] }), "outside the range", false],
     ["prose in the reviewed-files list", message({ files: REVIEW.files }).replace("- src/b.ts", "- src/b.ts\nAll reviewed."), "not a path bullet", true],
@@ -172,6 +180,8 @@ describe("parseCommitVerdict", () => {
   });
 
   it.each([
+    ["a non-blocking note named in the preamble", message({ preface: "One non-blocking note." })],
+    ["an identical final marker printed twice", `${message()}\n${commitMarker(REVIEW, "pass")}`],
     ["harmless text before the verdict line", message({ preface: "Here is my review." })],
     ["a sentence that mentions writing the verdict", message({ preface: "Checks are done. Writing the SlopCop verdict now." })],
     ["a ruled-out candidate explained at length", message().replace("## Must-fix findings", `Input checks passed. The one candidate does not meet the must-fix bar. ${"It has a caller. ".repeat(60)}
@@ -279,7 +289,7 @@ describe("parseCommitVerdict", () => {
 
 describe("parseCommitVerdict for a follow-up", () => {
   const TREE = "d".repeat(40);
-  const FOLLOW = { ...REVIEW, id: "commit_2", priorReviewId: "commit_1", interdiffTree: TREE, files: ["src/a.ts"] };
+  const FOLLOW = { ...REVIEW, id: "commit_2", priorReviewId: "commit_1", interdiffTree: TREE, files: ["src/a.ts"], mode: "follow-up" as const };
   const EARLIER = [
     { id: "commit_1.F1", severity: "must-fix" as const, state: "open" as const, path: "src/a.ts:9", title: "Charge once", text: "x", raisedIn: "commit_1" },
     { id: "commit_0.F2", severity: "must-fix" as const, state: "open" as const, path: "src/b.ts", title: "Owner", text: "y", raisedIn: "commit_0" },
@@ -398,13 +408,15 @@ describe("parseCommitVerdict for a follow-up", () => {
       `- commit_0.F2 — resolved — \`${FOLLOW.headSha}:src/b.ts:2\` checks the owner.`,
     ], ["None."], false);
     const asked: string[] = [];
-    const absent = async (sha: string, path: string) => { asked.push(`${sha}:${path}`); return path === "src/a.ts"; };
-    const deleted = await deletedFindingFiles(absent, FOLLOW, EARLIER);
+    const stateAt = async (sha: string, path: string) => { asked.push(`${sha}:${path}`); return "absent" as const; };
+    const deleted = await findingsInDeletedFiles(stateAt, FOLLOW, EARLIER, () => null);
     expect(asked).toEqual([`${HEAD}:src/a.ts`]);
     expect(parseCommitVerdict(body, FOLLOW, EARLIER, deleted).status).toBe("pass");
-    expect(parseCommitVerdict(body, FOLLOW, EARLIER, await deletedFindingFiles(async () => false, FOLLOW, EARLIER))).toMatchObject({
-      status: "incomplete", detail: expect.stringContaining("commit_1.F1 has no new-head line citation"),
-    });
+    for (const state of ["present", "unreadable"] as const) {
+      expect(parseCommitVerdict(body, FOLLOW, EARLIER, await findingsInDeletedFiles(async () => state, FOLLOW, EARLIER, () => null))).toMatchObject({
+        status: "incomplete", detail: expect.stringContaining("commit_1.F1 has no new-head line citation"),
+      });
+    }
   });
 
   it("does not excuse a finding whose deleted file is outside the reviewed range", async () => {
@@ -412,11 +424,32 @@ describe("parseCommitVerdict for a follow-up", () => {
       `- commit_1.F1 — resolved — \`${FOLLOW.headSha}:src/a.ts:3\` charges once.`,
       "- commit_0.F2 — resolved — src/b.ts is gone.",
     ], ["None."], false);
-    const deleted = await deletedFindingFiles(async () => true, FOLLOW, EARLIER);
-    expect([...deleted]).toEqual(["src/a.ts"]);
+    const deleted = await findingsInDeletedFiles(async () => "absent", FOLLOW, EARLIER, () => ({ headSha: BASE, files: ["src/b.ts"] }));
+    expect([...deleted]).toEqual(["commit_1.F1"]);
     expect(parseCommitVerdict(body, FOLLOW, EARLIER, deleted)).toMatchObject({
       status: "incomplete", detail: expect.stringContaining("commit_0.F2 has no new-head line citation"),
     });
+  });
+
+  it.each([
+    ["was removed after the review that raised it", "present", "absent", ["src/b.ts"], "pass"],
+    ["was already absent when reviewed", "absent", "absent", ["src/b.ts"], "incomplete"],
+    ["cannot be read at the raising review", "unreadable", "absent", ["src/b.ts"], "incomplete"],
+    ["cannot be read at the head", "present", "unreadable", ["src/b.ts"], "incomplete"],
+    ["is still at the head", "present", "present", ["src/b.ts"], "incomplete"],
+    ["was not covered by the raising review", "present", "absent", ["src/a.ts"], "incomplete"],
+  ] as const)("a full review settles an uncited finding only when its branch-only file is gone: it %s", async (_name, then, now, files, status) => {
+    const raisedHead = "f".repeat(40);
+    const full = { ...FOLLOW, mode: "full" as const };
+    const body = followUp("pass", [
+      `- commit_1.F1 — resolved — \`${HEAD}:src/a.ts:3\` charges once.`,
+      "- commit_0.F2 — resolved — src/b.ts is gone.",
+    ], ["None."], false);
+    const deleted = await findingsInDeletedFiles(
+      async (sha, path) => path !== "src/b.ts" ? "present" : sha === raisedHead ? then : now,
+      full, EARLIER, id => id === "commit_0" ? { headSha: raisedHead, files: [...files] } : null,
+    );
+    expect(parseCommitVerdict(body, full, EARLIER, deleted).status).toBe(status);
   });
 
   it("reads an earlier ID whose commit_ prefix is misspelled when its run token and number match one finding", () => {

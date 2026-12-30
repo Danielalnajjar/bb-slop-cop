@@ -2,7 +2,7 @@
 // created from. It makes the review's inputs SlopCop's facts rather than the
 // reviewer's: head and base are fetched and checked here, the changed paths are
 // read losslessly, and the patch the reviewer receives is produced here.
-import { execFile } from "node:child_process";
+import { execFile, type ExecFileException } from "node:child_process";
 import { posix as posixPath } from "node:path";
 import {
   COMMIT_DIFF_OPTIONS,
@@ -47,10 +47,16 @@ export interface CommitPrepareInput {
   testGrowth?: string;
 }
 
-class GitExit extends Error {
-  constructor(readonly args: string[], readonly code: unknown, stderr: string) {
-    super(`git ${args[0]} failed: ${stderr.trim() || String(code)}`);
-  }
+/** Why Git failed, on one line and without credentials from a remote URL. */
+function gitFailure(error: ExecFileException, stderr: string): string {
+  const said = stderr.split(/\r?\n/)
+    // SSH prints its warnings before the error that ended the command.
+    .filter(line => !/^\s*(?:warning:|\*\*)/i.test(line))
+    .join(" ").replace(/\s+/g, " ").trim()
+    .replace(/:\/\/[^\s/]*@/g, "://");
+  if (said !== "") return said;
+  if (error.signal) return `stopped by ${error.signal}${error.killed ? " at the time limit" : ""}`;
+  return typeof error.code === "number" ? `exit code ${error.code}` : error.code ?? "unknown cause";
 }
 
 /**
@@ -126,7 +132,7 @@ export async function prepareCommitReview(
         env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
       }, (error, stdout, stderr) => {
         if (error && !(options.allowExit1 === true && error.code === 1)) {
-          reject(Object.assign(new GitExit(args, error.code, stderr.toString("utf8")), {
+          reject(Object.assign(new Error(`git ${args[0]} failed: ${gitFailure(error, stderr.toString("utf8"))}`), {
             oversize: error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
           }));
         } else resolve({ stdout, exit1: error?.code === 1 });
@@ -139,11 +145,14 @@ export async function prepareCommitReview(
   const read = async (args: string[]) => (await run(args)).stdout.trim();
   const isAncestor = async (ancestor: string, descendant: string) =>
     !(await run(["merge-base", "--is-ancestor", ancestor, descendant], { allowExit1: true })).exit1;
-  const present = async (commit: string) => {
-    if (await run(["cat-file", "-e", `${commit}^{commit}`]).then(() => true, () => false)) return true;
+  /** Fetches a commit the checkout lacks; throws with Git's reason when that fails. */
+  const ensurePresent = async (commit: string) => {
+    if (await run(["cat-file", "-e", `${commit}^{commit}`]).then(() => true, () => false)) return;
     signal.throwIfAborted();
-    return run(["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
-      "--no-prune", "--no-recurse-submodules", "--refmap=", "origin", commit]).then(() => true, () => false);
+    await run(["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+      "--no-prune", "--no-recurse-submodules", "--refmap=", "origin", commit]).catch((error: Error) => {
+      throw new Error(`could not get commit ${commit} on the review machine: ${error.message}`.slice(0, 299));
+    });
   };
   const paths = async (from: string, to: string) =>
     (await run(["diff", "--name-only", ...COMMIT_DIFF_OPTIONS, "-z", from, to, "--"])).stdout.split("\0").filter(path => path !== "").sort();
@@ -236,9 +245,7 @@ export async function prepareCommitReview(
     if (await read(["for-each-ref", "--count=1", "refs/replace/"]) !== "") {
       return refused("the review machine's checkout has Git replacement refs (refs/replace/), so the review worktree would not show the commit's contents");
     }
-    for (const commit of [head, base]) {
-      if (!await present(commit)) return refused(`commit ${commit} is not available from origin on the review machine`);
-    }
+    for (const commit of [head, base]) await ensurePresent(commit);
     if (!await isAncestor(base, head)) return refused(`base ${base} is not an ancestor of head ${head}`);
     const files = await paths(base, head);
     if (files.length === 0) return refused(`head ${head} changes no files relative to base ${base}`);
@@ -365,9 +372,7 @@ export async function prepareCommitReview(
     const full = (reason: Extract<CommitFollow, { kind: "full" }>["reason"], detail: string): CommitFollow =>
       ({ kind: "full", reason, detail });
     try {
-      for (const commit of [prior.head, prior.base]) {
-        if (!await present(commit)) return full("git_error", `earlier commit ${commit} is not available from origin`);
-      }
+      for (const commit of [prior.head, prior.base]) await ensurePresent(commit);
       if (!await isAncestor(prior.base, prior.head)) {
         return full("history_changed", `the earlier base ${prior.base} is not an ancestor of the earlier head`);
       }
